@@ -1,0 +1,379 @@
+const SAMPLE_RATE = 24000;
+const FADE_SECONDS = 0.02;
+
+export interface PlaybackAckPayload {
+  mode_epoch: number;
+  turn_id: number;
+  segment_id: number;
+  status: "spoken" | "aborted_partial";
+}
+
+interface ActiveSource {
+  node: AudioBufferSourceNode;
+  gain: GainNode;
+  segmentId: number;
+  turnId: number;
+  epoch: number;
+  endTime: number;
+}
+
+export class PcmPlayer {
+  private ctx: AudioContext | null = null;
+  private analyser: AnalyserNode | null = null;
+  private analyserData: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(256));
+  private turnGain: GainNode | null = null;
+
+  private activeSources: ActiveSource[] = [];
+  private nextStartTime = 0;
+
+  private acceptedEpoch = 1;
+  private safetyRev = 0;
+  private lastFullSegmentId = 0;
+  private activeTurnId = 0;
+  private minAcceptedTurnId = 0;
+  private segmentEndTimes = new Map<number, number>();
+  private ackedSegments = new Set<string>();
+  private completedSegments = new Set<number>();
+  private startedSegments = new Set<string>();
+  private pendingStartTimers = new Set<number>();
+  private deferredStarts: Array<() => void> = [];
+  private onAck?: (payload: PlaybackAckPayload) => void;
+  private onSegmentStart?: (epoch: number, turnId: number, segmentId: number) => void;
+  private onAudioBlocked?: (blocked: boolean) => void;
+
+  constructor(
+    onAck?: (payload: PlaybackAckPayload) => void,
+    onSegmentStart?: (epoch: number, turnId: number, segmentId: number) => void,
+    onAudioBlocked?: (blocked: boolean) => void
+  ) {
+    this.onAck = onAck;
+    this.onSegmentStart = onSegmentStart;
+    this.onAudioBlocked = onAudioBlocked;
+  }
+
+  private clearStartTimers(): void {
+    for (const id of this.pendingStartTimers) {
+      globalThis.clearTimeout(id);
+    }
+    this.pendingStartTimers.clear();
+    this.startedSegments.clear();
+    this.deferredStarts = [];
+  }
+
+  private ensureContext(): AudioContext {
+    if (!this.ctx) {
+      this.ctx = new AudioContext();
+      this.analyser = this.ctx.createAnalyser();
+      this.analyser.fftSize = 256;
+      this.analyserData = new Uint8Array(new ArrayBuffer(this.analyser.frequencyBinCount));
+      this.analyser.connect(this.ctx.destination);
+    }
+    if (this.ctx.state === "suspended") {
+      this.onAudioBlocked?.(true);
+      void this.ctx.resume().then(() => {
+        if (this.ctx?.state === "running") {
+          this.onAudioBlocked?.(false);
+          const pending = this.deferredStarts.splice(0);
+          for (const run of pending) run();
+        }
+      }).catch(() => {
+        this.onAudioBlocked?.(true);
+      });
+    } else if (this.ctx.state === "running") {
+      this.onAudioBlocked?.(false);
+    }
+    return this.ctx;
+  }
+
+  private createFreshTurnGain(ctx: AudioContext): GainNode {
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(1.0, ctx.currentTime);
+    if (this.analyser) {
+      gain.connect(this.analyser);
+    }
+    this.turnGain = gain;
+    return gain;
+  }
+
+  public syncEpoch(epoch: number): void {
+    if (epoch > this.acceptedEpoch) {
+      this.acceptedEpoch = epoch;
+      this.lastFullSegmentId = 0;
+      this.completedSegments.clear();
+      this.segmentEndTimes.clear();
+    }
+  }
+
+  public beginSegment(epoch: number, turnId: number, _segmentId: number): boolean {
+    if (epoch !== this.acceptedEpoch || turnId <= this.minAcceptedTurnId || turnId < this.activeTurnId) return false;
+    const ctx = this.ensureContext();
+    if (turnId !== this.activeTurnId) {
+      this.stopTurn(this.activeTurnId);
+      this.activeTurnId = turnId;
+      this.lastFullSegmentId = 0;
+      this.completedSegments.clear();
+      this.segmentEndTimes.clear();
+      this.createFreshTurnGain(ctx);
+    } else if (!this.turnGain) {
+      this.createFreshTurnGain(ctx);
+    }
+    return true;
+  }
+
+  public enqueuePcmBase64(
+    epoch: number,
+    turnId: number,
+    segmentId: number,
+    pcmB64: string,
+    sampleRate = SAMPLE_RATE
+  ): boolean {
+    if (epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) {
+      return false;
+    }
+    const ctx = this.ensureContext();
+    const gain = this.turnGain ?? this.createFreshTurnGain(ctx);
+
+    const raw = atob(pcmB64);
+    const sampleCount = Math.floor(raw.length / 2);
+    if (sampleCount === 0) return false;
+
+    const floatData = new Float32Array(sampleCount);
+    for (let i = 0; i < sampleCount; i++) {
+      const lo = raw.charCodeAt(i * 2);
+      const hi = raw.charCodeAt(i * 2 + 1);
+      let val = (hi << 8) | lo;
+      if (val >= 0x8000) val -= 0x10000;
+      floatData[i] = val / 32768;
+    }
+
+    const rate = sampleRate > 0 ? sampleRate : SAMPLE_RATE;
+    const buffer = ctx.createBuffer(1, sampleCount, rate);
+    buffer.copyToChannel(floatData, 0);
+
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(gain);
+
+    const startTime = Math.max(ctx.currentTime + 0.015, this.nextStartTime);
+    const endTime = startTime + buffer.duration;
+    this.nextStartTime = endTime;
+    this.segmentEndTimes.set(segmentId, endTime);
+
+    const segKey = `${epoch}:${turnId}:${segmentId}`;
+    if (!this.startedSegments.has(segKey)) {
+      this.startedSegments.add(segKey);
+      const emitStart = () => {
+        if (epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) return;
+        this.onSegmentStart?.(epoch, turnId, segmentId);
+      };
+      const scheduleStart = () => {
+        if (epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) return;
+        const delayMs = Math.max(0, Math.round((startTime - ctx.currentTime) * 1000));
+        if (delayMs <= 20) {
+          emitStart();
+        } else {
+          const timerId = globalThis.setTimeout(() => {
+            this.pendingStartTimers.delete(timerId as unknown as number);
+            emitStart();
+          }, delayMs) as unknown as number;
+          this.pendingStartTimers.add(timerId);
+        }
+      };
+      // Do not falsely show subtitles as "speaking" while AudioContext is suspended
+      if (ctx.state === "running") {
+        scheduleStart();
+      } else {
+        this.deferredStarts.push(scheduleStart);
+      }
+    }
+
+    const entry: ActiveSource = {
+      node: source,
+      gain,
+      segmentId,
+      turnId,
+      epoch,
+      endTime,
+    };
+    this.activeSources.push(entry);
+
+    source.onended = () => {
+      this.activeSources = this.activeSources.filter((s) => s !== entry);
+    };
+    source.start(startTime);
+    return true;
+  }
+
+  public markSegmentEnd(epoch: number, turnId: number, segmentId: number): void {
+    if (epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) return;
+    const ctx = this.ctx;
+    const endTime = this.segmentEndTimes.get(segmentId);
+    if (!ctx || endTime === undefined) return;
+
+    const acknowledge = () => {
+      if (epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) return;
+      const key = `${epoch}:${turnId}:${segmentId}`;
+      if (this.ackedSegments.has(key)) return;
+      this.ackedSegments.add(key);
+      this.completedSegments.add(segmentId);
+      while (this.completedSegments.has(this.lastFullSegmentId + 1)) {
+        this.lastFullSegmentId += 1;
+      }
+      this.onAck?.({
+        mode_epoch: epoch,
+        turn_id: turnId,
+        segment_id: segmentId,
+        status: "spoken",
+      });
+    };
+    const last = this.activeSources.find(
+      (source) => source.turnId === turnId && source.segmentId === segmentId && source.endTime === endTime
+    );
+    if (!last) {
+      acknowledge();
+      return;
+    }
+    last.node.addEventListener("ended", acknowledge, { once: true });
+  }
+
+  public stopTurn(turnId: number): void {
+    if (turnId > this.minAcceptedTurnId) {
+      this.minAcceptedTurnId = turnId;
+    }
+    if (this.activeTurnId !== turnId || !turnId) return;
+    this.stopActive(turnId);
+  }
+
+  /** Immediately stop current turn audio & pending subtitles while retaining an invalidated turn floor. */
+  public stopActive(invalidateThroughTurnId?: number): void {
+    const floor = Math.max(this.minAcceptedTurnId, this.activeTurnId, invalidateThroughTurnId ?? 0);
+    this.minAcceptedTurnId = floor;
+    const oldGain = this.turnGain;
+    this.turnGain = null;
+    for (const source of this.activeSources) {
+      try {
+        source.node.stop();
+      } catch {
+        // already stopped
+      }
+    }
+    try {
+      oldGain?.disconnect();
+    } catch {
+      // already disconnected
+    }
+    this.activeSources = [];
+    this.nextStartTime = 0;
+    this.activeTurnId = 0;
+    this.lastFullSegmentId = 0;
+    this.completedSegments.clear();
+    this.segmentEndTimes.clear();
+    this.ackedSegments.clear();
+    this.clearStartTimers();
+  }
+
+  /**
+   * Immediate local privacy cutoff (does not wait for backend):
+   * Isolates the fading GainNode so any subsequent public speech can NEVER cancel the fade-out.
+   */
+  public instantPrivacyCutoff(): {
+    safetyRev: number;
+    turnId: number;
+    lastFullSegmentId: number;
+    localCutMs: number;
+  } {
+    const t0 = performance.now();
+    this.safetyRev += 1;
+    this.acceptedEpoch += 1;
+
+    const dyingGain = this.turnGain;
+    const dyingSources = this.activeSources;
+    this.turnGain = null;
+    this.activeSources = [];
+    this.nextStartTime = 0;
+
+    if (this.ctx && dyingGain) {
+      const now = this.ctx.currentTime;
+      dyingGain.gain.cancelScheduledValues(now);
+      dyingGain.gain.setValueAtTime(dyingGain.gain.value, now);
+      dyingGain.gain.linearRampToValueAtTime(0.0, now + FADE_SECONDS);
+
+      const stopAt = now + FADE_SECONDS + 0.004;
+      for (const item of dyingSources) {
+        try {
+          item.node.stop(stopAt);
+        } catch {
+          // already stopped
+        }
+      }
+      globalThis.setTimeout(() => {
+        try {
+          dyingGain.disconnect();
+        } catch {
+          // already disconnected
+        }
+      }, 40);
+    }
+
+    this.clearStartTimers();
+    const lastFull = this.lastFullSegmentId;
+    const cutTurnId = this.activeTurnId;
+    if (cutTurnId > this.minAcceptedTurnId) {
+      this.minAcceptedTurnId = cutTurnId;
+    }
+    this.activeTurnId = 0;
+    this.lastFullSegmentId = 0;
+    this.completedSegments.clear();
+    this.segmentEndTimes.clear();
+    this.ackedSegments.clear();
+
+    const localCutMs = Number((performance.now() - t0).toFixed(2));
+    return {
+      safetyRev: this.safetyRev,
+      turnId: cutTurnId,
+      lastFullSegmentId: lastFull,
+      localCutMs,
+    };
+  }
+
+  public unlock(): void {
+    if (this.ctx?.state === "suspended") {
+      this.ensureContext();
+    }
+  }
+
+  public dispose(): void {
+    this.instantPrivacyCutoff();
+    const ctx = this.ctx;
+    this.ctx = null;
+    this.analyser = null;
+    if (ctx && typeof ctx.close === "function") {
+      void ctx.close().catch(() => {});
+    }
+  }
+
+  get currentTurnId(): number {
+    return this.activeTurnId;
+  }
+
+  get invalidatedThroughTurnId(): number {
+    return this.minAcceptedTurnId;
+  }
+
+  get isPlaying(): boolean {
+    return this.ctx?.state === "running" && this.activeSources.length > 0;
+  }
+
+  /** Normalized post-gain audio amplitude [0..1] for mouth lip-sync */
+  public getMouthAmplitude(): number {
+    if (!this.analyser || !this.ctx || this.ctx.state !== "running") return 0;
+    this.analyser.getByteTimeDomainData(this.analyserData);
+    let sumSq = 0;
+    for (let i = 0; i < this.analyserData.length; i++) {
+      const v = (this.analyserData[i] - 128) / 128;
+      sumSq += v * v;
+    }
+    const rms = Math.sqrt(sumSq / this.analyserData.length);
+    return Math.min(1, rms * 5.2);
+  }
+}

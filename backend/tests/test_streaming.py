@@ -1,0 +1,221 @@
+import asyncio
+import base64
+import io
+import json
+import math
+import struct
+import wave
+
+import httpx
+import pytest
+from websockets.asyncio.server import serve
+
+from app import main
+from app.config import Settings
+from app.memory import DomainMemoryStore
+from app.providers import ModelAdapters, SAMPLE_RATE, wav_bytes_to_pcm24k
+from app.state import PresenceSession
+
+
+@pytest.mark.parametrize("mode", ["cloud", "local"])
+def test_first_audio_precedes_last_sse_token(mode, tmp_path, monkeypatch):
+    async def run():
+        heard = asyncio.Event()
+        sent = []
+
+        def delta(token):
+            return ('data: ' + json.dumps({'choices': [{'delta': {'content': token}}]}, ensure_ascii=False) + '\n\n').encode()
+
+        class DelayedTokens(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b': keepalive\n\ndata: {"choices":[{"delta":{"role":"assistant"}}]}\n\n'
+                first = delta('第') + delta('一句。')
+                yield first[:55]
+                yield first[55:]
+                await heard.wait()
+                yield delta('温度是 3.') + delta('5 度！Second.') + delta('尾句')
+                yield b'data: {"choices":[]}\n\ndata: [DONE]\n\n'
+
+        class Socket:
+            async def send_json(self, message):
+                sent.append(message)
+                if message['type'] == 'audio.chunk':
+                    heard.set()
+
+        def chat(request):
+            assert request.method == 'POST' and request.url.path.endswith('/chat/completions')
+            assert json.loads(request.content)['stream'] is True
+            return httpx.Response(200, stream=DelayedTokens(), headers={'Content-Type': 'text/event-stream'})
+
+        factory = httpx.AsyncClient
+        monkeypatch.setattr(httpx, 'AsyncClient', lambda **kwargs: factory(transport=httpx.MockTransport(chat), **kwargs))
+        adapters = ModelAdapters(Settings(provider_mode=mode, tts_provider='synthetic'))
+        stores = [DomainMemoryStore(tmp_path / f'{name}.db') for name in ('private', 'public')]
+        session = PresenceSession(*stores)
+        monkeypatch.setattr(main, 'session', session)
+        monkeypatch.setattr(main, 'adapters', adapters)
+        turn = session.start_user_turn('你好', 1)
+        try:
+            await asyncio.wait_for(main._stream_turn_reply(Socket(), turn, 1,
+                adapters.generate_reply(session.build_chat_messages('你好'), 'private'), 'private'), 3)
+            assert [m['text'] for m in sent if m['type'] == 'segment.begin'] == ['第一句。', '温度是 3.5 度！', 'Second.', '尾句']
+            for end in (m for m in sent if m['type'] == 'segment.end'):
+                offset = 0
+                for chunk in (m for m in sent if m['type'] == 'audio.chunk' and m['segment_id'] == end['segment_id']):
+                    assert chunk['sample_offset'] == offset
+                    offset += len(base64.b64decode(chunk['pcm_b64'])) // 2
+                assert end['total_samples'] == offset > 0
+        finally:
+            for store in stores:
+                store.close()
+
+    asyncio.run(run())
+
+
+def test_cosyvoice_websocket_protocol_and_keyless_fallback(monkeypatch):
+    async def run():
+        received = []
+        headers = []
+
+        async def service(ws):
+            headers.append(ws.request.headers['Authorization'])
+            start = json.loads(await ws.recv())
+            received.append(start)
+            await ws.send(json.dumps({'header': {'event': 'task-started'}}))
+            received.extend([json.loads(await ws.recv()), json.loads(await ws.recv())])
+            await ws.send(b'\x10\x00\x20\x00')
+            await ws.send(b'\x30\x00')
+            await ws.send(json.dumps({'header': {'event': 'task-finished'}}))
+
+        monkeypatch.setenv('no_proxy', '127.0.0.1,localhost')
+        async with serve(service, '127.0.0.1', 0) as server:
+            url = f'ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/api-ws/v1/inference'
+            adapters = ModelAdapters(Settings(tts_provider='dashscope', dashscope_api_key='test-key', tts_ws_url=url))
+            chunks = [chunk async for chunk in adapters.stream_voice_pcm('开口了。')]
+        assert headers == ['Bearer test-key']
+        assert [cmd['header']['action'] for cmd in received] == ['run-task', 'continue-task', 'finish-task']
+        assert len({cmd['header']['task_id'] for cmd in received}) == 1
+        params = received[0]['payload']['parameters']
+        assert (params['sample_rate'], params['format']) == (SAMPLE_RATE, 'pcm') == (24000, 'pcm')
+        assert received[1]['payload']['input']['text'] == '开口了。'
+        assert [(offset, base64.b64decode(pcm), total) for offset, pcm, total in chunks] == [
+            (0, b'\x10\x00\x20\x00', 2), (2, b'\x30\x00', 3)]
+
+        fallback = ModelAdapters(Settings(tts_provider='dashscope', dashscope_api_key='', tts_ws_url=url))
+        synthetic = ModelAdapters(Settings(tts_provider='synthetic'))
+        assert [c async for c in fallback.stream_voice_pcm('你好')] == [c async for c in synthetic.stream_voice_pcm('你好')]
+
+    asyncio.run(run())
+
+
+def _make_wav_bytes(sample_rate: int, channels: int, duration_sec: float = 0.25) -> bytes:
+    frames = int(sample_rate * duration_sec)
+    raw = bytearray()
+    for i in range(frames):
+        val = int(12000 * math.sin(2 * math.pi * 440 * i / sample_rate))
+        for _ in range(channels):
+            raw.extend(struct.pack('<h', val))
+    buf = io.BytesIO()
+    with wave.open(buf, 'wb') as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(bytes(raw))
+    return buf.getvalue()
+
+
+def test_wav_bytes_to_pcm24k_resamples_stereo_and_mono():
+    mono_32k = _make_wav_bytes(32000, 1, 0.25)
+    pcm_mono = wav_bytes_to_pcm24k(mono_32k, SAMPLE_RATE)
+    assert len(pcm_mono) // 2 == int(SAMPLE_RATE * 0.25)
+
+    stereo_48k = _make_wav_bytes(48000, 2, 0.25)
+    pcm_stereo = wav_bytes_to_pcm24k(stereo_48k, SAMPLE_RATE)
+    assert len(pcm_stereo) // 2 == int(SAMPLE_RATE * 0.25)
+
+
+def test_openai_http_tts_protocol_and_chunking(monkeypatch):
+    async def run():
+        seen = []
+        wav_32k = _make_wav_bytes(32000, 1, 0.3)
+
+        def handler(request: httpx.Request):
+            seen.append((request.method, str(request.url), json.loads(request.content)))
+            return httpx.Response(200, content=wav_32k, headers={'Content-Type': 'audio/wav'})
+
+        trust_envs = []
+        real_client = httpx.AsyncClient
+
+        def fake_client(**kwargs):
+            trust_envs.append(kwargs.get('trust_env'))
+            return real_client(transport=httpx.MockTransport(handler), **kwargs)
+
+        monkeypatch.setattr(httpx, 'AsyncClient', fake_client)
+        adapters = ModelAdapters(Settings(
+            tts_provider='openai',
+            tts_base_url='http://127.0.0.1:9880/v1',
+            tts_voice='温柔',
+            tts_speed=0.95,
+        ))
+        chunks = [c async for c in adapters.stream_voice_pcm('你好呀。', chunk_samples=2000)]
+
+        assert trust_envs == [False]
+        assert len(seen) == 1
+        assert seen[0][0] == 'POST' and seen[0][1] == 'http://127.0.0.1:9880/v1/audio/speech'
+        assert seen[0][2]['input'] == '你好呀。'
+        assert seen[0][2]['voice'] == '温柔'
+        assert seen[0][2]['response_format'] == 'wav'
+        assert seen[0][2]['speed'] == 0.95
+
+        offset = 0
+        for start, b64, total in chunks:
+            assert start == offset
+            offset += len(base64.b64decode(b64)) // 2
+            assert total == offset
+        assert adapters.last_sample_rate == 32000
+        assert offset == int(32000 * 0.3)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('resume_before_return', [False, True])
+def test_rolling_summary_preserves_new_turns_and_drops_old_epoch(resume_before_return, tmp_path):
+    async def run():
+        stores = [DomainMemoryStore(tmp_path / f'{name}.db') for name in ('private', 'public')]
+        session = PresenceSession(*stores, compact_threshold=6)
+        adapters = ModelAdapters(Settings(provider_mode='replay'))
+        for i in range(6):
+            session.start_user_turn(f'消息{i}', 1)
+        gate = asyncio.Event()
+
+        async def delayed(old, text):
+            try:
+                await gate.wait()
+            except asyncio.CancelledError:
+                await gate.wait()
+            return await adapters.summarize_private(old, text)
+
+        try:
+            session.schedule_summary(delayed)
+            pending = session.summary_task
+            await asyncio.sleep(0)
+            session.start_user_turn('摘要运行期间的新消息', 1)
+            session.schedule_summary(delayed)
+            assert session.summary_task is pending
+            if resume_before_return:
+                session.cut_to_public()
+                session.resume_private(2)
+            gate.set()
+            await pending
+            if resume_before_return:
+                assert len(session.private_history) == 7 and stores[0].latest_summary() == ('', 0)
+            else:
+                summary, count = stores[0].latest_summary()
+                assert count == 2 and '消息0' in summary and '消息1' in summary
+                assert [m.text for m in session.private_history] == ['消息2', '消息3', '消息4', '消息5', '摘要运行期间的新消息']
+            assert stores[1].latest_summary() == ('', 0)
+        finally:
+            for store in stores:
+                store.close()
+
+    asyncio.run(run())

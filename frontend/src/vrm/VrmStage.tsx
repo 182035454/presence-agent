@@ -1,0 +1,229 @@
+import React, { useEffect, useRef, useState } from "react";
+import * as THREE from "three";
+import { loadAvatar, relaxArms, framePortrait, type AvatarRig, type AvatarSource } from "./avatarRig";
+import { IdleBehavior } from "./idleBehavior";
+import { VrmaPlayer } from "./vrmaPlayer";
+import { GazeTarget } from "../types";
+
+interface VrmStageProps {
+  gazeRef: React.MutableRefObject<GazeTarget>;
+  readInteraction: () => { tick: number; active: boolean; mouth: number };
+  source: AvatarSource;
+}
+
+export const VrmStage: React.FC<VrmStageProps> = ({
+  gazeRef,
+  readInteraction,
+  source,
+}) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [statusText, setStatusText] = useState<string>("正在加载 3D 角色...");
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x111726);
+
+    const camera = new THREE.PerspectiveCamera(
+      28,
+      container.clientWidth / container.clientHeight,
+      0.1,
+      20
+    );
+    camera.position.set(0, 1.38, 1.35);
+
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: true });
+    } catch (err) {
+      setStatusText(`WebGL 初始化失败：${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setSize(container.clientWidth, container.clientHeight);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    container.appendChild(renderer.domElement);
+
+    // Three-point studio lighting for clean anime shading
+    const hemi = new THREE.HemisphereLight(0xf0f6ff, 0x2b3347, 1.05);
+    scene.add(hemi);
+
+    const keyLight = new THREE.DirectionalLight(0xfff6ec, 1.45);
+    keyLight.position.set(1.2, 2.0, 2.2);
+    scene.add(keyLight);
+
+    const rimLight = new THREE.DirectionalLight(0x93c5fd, 0.75);
+    rimLight.position.set(-1.5, 1.8, -1.6);
+    scene.add(rimLight);
+
+    // World-space target that VRM eyes track
+    const lookTargetObj = new THREE.Object3D();
+    lookTargetObj.position.set(0, 1.42, 2.0);
+    scene.add(lookTargetObj);
+
+    let rig: AvatarRig | null = null;
+    let player: VrmaPlayer | undefined;
+    let portrait: ReturnType<typeof framePortrait>;
+    const clock = new THREE.Clock();
+    let pitchRollSign = 1;
+    const baseRotations = new Map<THREE.Object3D, THREE.Quaternion>();
+    const angles = new THREE.Euler(), delta = new THREE.Quaternion();
+    const headForward = new THREE.Vector3(), headPosition = new THREE.Vector3();
+    function rotateBone(bone: THREE.Object3D | undefined, pitch: number, yaw: number, roll: number) {
+      angles.set(pitch * pitchRollSign, yaw, roll * pitchRollSign);
+      bone?.quaternion.multiply(delta.setFromEuler(angles));
+    }
+    let disposed = false;
+    setStatusText(`正在加载 ${source.name}…`);
+    loadAvatar(source, lookTargetObj).then(avatar => {
+      if (disposed) { avatar.dispose(); return; }
+      rig = avatar;
+      // PMX clips read the inverse bind matrices even when downloads finish after relaxArms.
+      player = VrmaPlayer.load(avatar.vrm ?? avatar.root as THREE.SkinnedMesh);
+      relaxArms(avatar);
+      scene.add(avatar.root);
+      portrait = framePortrait(avatar, camera);
+      for (const joint of ["spine", "chest", "neck", "head", "leftEye", "rightEye"] as const) {
+        if (joint === "spine" && !avatar.vrm) continue;
+        const bone = avatar.bones[joint];
+        if (bone) baseRotations.set(bone, new THREE.Quaternion());
+      }
+      // VRM 0 faces the camera after a half turn, which reverses its local pitch and roll axes.
+      pitchRollSign = avatar.root.getWorldDirection(new THREE.Vector3()).z < 0 ? -1 : 1;
+      clock.start();
+    }).catch(() => {
+      if (!disposed) setStatusText(source.format === "pmx"
+        ? "未能加载 PMX：请将 model.pmx 与原贴图目录放入 frontend/public/mmd/"
+        : "未能加载 VRM：请选择有效的 .vrm 文件");
+    });
+
+    const idle = new IdleBehavior("gentle");
+    const neutral = idle.update(0, true);
+    const smooth = { ...neutral };
+    let lastTick = 0;
+    let lastLabel = "";
+    let motionStarted = false;
+    let gazeWeight = 1;
+    let smoothLean = 0;
+    let smoothMouth = 0;
+    let smoothHappy = 0;
+    let nextBlinkAt = 2.4;
+
+    let rafId = 0;
+
+    const animate = () => {
+      rafId = requestAnimationFrame(animate);
+      const elapsed = clock.getDelta();
+      // Keep motion and Ammo physics advancing on the same capped frame step even at low FPS
+      const dt = Math.min(elapsed, 1 / 30);
+      const t = clock.elapsedTime;
+
+      if (rig) {
+        const g = gazeRef.current;
+        const interaction = readInteraction();
+        const active = interaction.active || interaction.tick !== lastTick || g.glanceMode !== "user";
+        lastTick = interaction.tick;
+        const motion = player?.update(dt, active);
+        if (motion && !motionStarted) {
+          motionStarted = true;
+          rig.resetPhysics?.();
+        }
+        for (const [bone, base] of baseRotations) base.copy(bone.quaternion);
+        const pose = motion ? neutral : idle.update(dt, active);
+        const label = motion?.label || pose.label || source.format.toUpperCase();
+        if (label !== lastLabel) {
+          lastLabel = label;
+          setStatusText(`${source.name} · ${label}`);
+        }
+
+        // Let a deliberate look away take over even when the user's face is at the edge of the camera.
+        const gazeOffset = Math.max(Math.abs(pose.eyeX), Math.abs(pose.eyeY));
+        const follow = pose.state === "attentive" ? 1 : Math.max(0, 1 - 2.5 * gazeOffset);
+        const x = g.x * follow, y = g.y * follow;
+        const damp = (from: number, to: number, rate: number) => THREE.MathUtils.damp(from, to, rate, dt);
+        const headRate = active ? 10 : 6.5;
+        smooth.eyeX = damp(smooth.eyeX, THREE.MathUtils.clamp(x + pose.eyeX, -1, 1), 20);
+        smooth.eyeY = damp(smooth.eyeY, THREE.MathUtils.clamp(y + pose.eyeY, -1, 1), 20);
+        smooth.headX = damp(smooth.headX, -y * 0.24 + pose.headX, headRate);
+        smooth.headY = damp(smooth.headY, x * 0.46 + pose.headY, headRate);
+        smooth.headZ = damp(smooth.headZ, -x * 0.05 + pose.headZ, headRate);
+        gazeWeight = damp(gazeWeight, motion?.isHabit ? 0.15 : 1, active ? 12 : 7);
+        smoothLean = damp(smoothLean, g.leanIn, 5);
+        smooth.blinkFloor = damp(smooth.blinkFloor, motion?.blinkFloor ?? pose.blinkFloor, 12);
+        smoothMouth = damp(smoothMouth, Math.min(1, interaction.mouth + pose.mouthAdd), 24);
+        smoothHappy = damp(smoothHappy, (g.glanceMode === "bystander" ? 0 : 0.12) + (motion?.happyAdd ?? pose.happyAdd), 9);
+
+        const { spine, chest, neck, head, leftEye, rightEye } = rig.bones;
+        const pitch = smooth.headX * gazeWeight, yaw = smooth.headY * gazeWeight;
+        let chestPitch = smoothLean * 0.1 * gazeWeight;
+        if (!motion) {
+          const sway = active ? 0 : Math.sin(t * 0.85) * 0.012;
+          smooth.spineX = damp(smooth.spineX, pose.spineX, 5);
+          smooth.spineZ = damp(smooth.spineZ, pose.spineZ + sway, 5);
+          smooth.chestX = damp(smooth.chestX, pose.chestX, 5);
+          smooth.breathAmp = damp(smooth.breathAmp, pose.breathAmp, 5);
+          const breathe = Math.sin(t * 2) * 0.018 * smooth.breathAmp;
+          if (rig.vrm) rotateBone(spine, breathe * 0.4 + smoothLean * 0.08 + smooth.spineX, 0, smooth.spineZ);
+          chestPitch += breathe + smooth.chestX;
+        }
+        rotateBone(chest, chestPitch, yaw * 0.17, 0);
+        const headShare = neck ? 0.5 : 1;
+        rotateBone(neck, pitch * 0.5, yaw * 0.5, 0);
+        rotateBone(head, pitch * headShare, yaw * headShare, smooth.headZ * gazeWeight);
+        const { head: anchor, height } = portrait;
+        lookTargetObj.position.set(anchor.x + smooth.eyeX * height * 0.75,
+          anchor.y + smooth.eyeY * height * 0.32, anchor.z + height);
+        if (motion && head) {
+          headForward.set(0, 0, height * pitchRollSign).applyQuaternion(head.getWorldQuaternion(delta));
+          lookTargetObj.position.lerp(headForward.add(head.getWorldPosition(headPosition)), 1 - gazeWeight);
+        }
+        for (const eye of [leftEye, rightEye]) rotateBone(eye, -smooth.eyeY * 0.16 * gazeWeight, smooth.eyeX * 0.26 * gazeWeight, 0);
+
+        // L3: Lip-sync + natural blink + subtle expression
+        const blinkTime = t - nextBlinkAt;
+        const blink = blinkTime >= 0 && blinkTime < 0.14 ? Math.sin(blinkTime / 0.14 * Math.PI) : 0;
+        if (blinkTime >= 0.14) nextBlinkAt = t + 2.6 + Math.random() * 2.8;
+        rig.express(smoothMouth, smooth.blinkFloor + (1 - smooth.blinkFloor) * blink, smoothHappy);
+        rig.update(dt);
+      }
+
+      renderer.render(scene, camera);
+      // The mixer can skip unchanged or untracked bones. Leave it the clean pose for its next frame.
+      for (const [bone, base] of baseRotations) bone.quaternion.copy(base);
+    };
+    animate();
+
+    const onResize = () => {
+      if (!container) return;
+      camera.aspect = container.clientWidth / container.clientHeight;
+      if (rig) framePortrait(rig, camera, portrait);
+      else camera.updateProjectionMatrix();
+      renderer.setSize(container.clientWidth, container.clientHeight);
+    };
+    const resize = new ResizeObserver(onResize);
+    resize.observe(container);
+
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(rafId);
+      resize.disconnect();
+      player?.dispose();
+      rig?.dispose();
+      renderer.dispose();
+      if (renderer.domElement.parentNode === container) {
+        container.removeChild(renderer.domElement);
+      }
+    };
+  }, [source, gazeRef, readInteraction]);
+
+  return (
+    <div className="stage-wrap">
+      <div ref={containerRef} className="stage-canvas" />
+      <div className="stage-badge">{statusText}</div>
+    </div>
+  );
+};

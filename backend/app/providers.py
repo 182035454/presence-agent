@@ -1,0 +1,474 @@
+from __future__ import annotations
+
+from array import array
+from collections.abc import Callable
+from dataclasses import dataclass
+import asyncio
+import base64
+import io
+import json
+import math
+import re
+import struct
+import sys
+from typing import AsyncIterator
+from uuid import uuid4
+import wave
+
+import httpx
+from websockets.asyncio.client import connect
+
+from .config import Settings, is_loopback_url
+from .state import SUMMARY_SYSTEM_PROMPT
+
+SAMPLE_RATE = 24000
+SENTENCE_END = re.compile(r'''(?:[。！？!?；;\n]+|(?<!\d)\.|\.(?=\D))[”’」』"']*''')
+_UNCERTAIN_VISION_RE = re.compile(r"(不确定|看不清|无法辨认|太模糊|未收到画面)")
+
+
+def take_sentences(text: str) -> tuple[list[str], str]:
+    start = 0
+    sentences = []
+    for end in SENTENCE_END.finditer(text):
+        sentence = text[start:end.end()].strip()
+        if sentence:
+            sentences.append(sentence)
+        start = end.end()
+    return sentences, text[start:]
+
+
+async def text_sentences(text: str) -> AsyncIterator[str]:
+    sentences, tail = take_sentences(text)
+    for sentence in sentences:
+        yield sentence
+    if tail.strip():
+        yield tail.strip()
+
+
+def synthesize_synthetic_pcm(text: str, sample_rate: int = SAMPLE_RATE) -> bytes:
+    """
+    Generate audible, gentle speech-cadence 24kHz 16-bit mono PCM for zero-key replay/testing.
+    """
+    char_count = max(4, min(len(text), 48))
+    samples: list[int] = []
+    syllable_samples = int(sample_rate * 0.14)
+    gap_samples = int(sample_rate * 0.03)
+    base_freqs = [293.66, 329.63, 349.23, 392.00, 440.00]
+
+    for idx in range(char_count):
+        freq = base_freqs[(ord(text[idx % len(text)]) + idx) % len(base_freqs)]
+        for i in range(syllable_samples):
+            t = i / sample_rate
+            env = math.sin(math.pi * i / syllable_samples) ** 0.7
+            wave_val = 0.65 * math.sin(2 * math.pi * freq * t) + 0.25 * math.sin(
+                2 * math.pi * (freq * 2.0) * t
+            )
+            samples.append(int(wave_val * env * 9000))
+        samples.extend([0] * gap_samples)
+
+    return struct.pack(f"<{len(samples)}h", *samples)
+
+
+def wav_bytes_to_mono_pcm(wav_bytes: bytes) -> tuple[bytes, int]:
+    """Decode a 16-bit WAV buffer to little-endian mono PCM16 at its native sample rate."""
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        src_rate = wf.getframerate()
+        raw = wf.readframes(wf.getnframes())
+    if sampwidth != 2:
+        raise ValueError(f"Unsupported WAV sample width: {sampwidth * 8}-bit (expected 16-bit PCM)")
+    if not raw:
+        return b"", src_rate
+
+    samples = array("h")
+    samples.frombytes(raw)
+    if sys.byteorder != "little":
+        samples.byteswap()
+
+    if channels > 1:
+        frame_count = len(samples) // channels
+        mono = array("h", (sum(samples[i * channels : (i + 1) * channels]) // channels for i in range(frame_count)))
+    else:
+        mono = samples
+
+    if sys.byteorder != "little":
+        mono.byteswap()
+    return mono.tobytes(), src_rate
+
+
+def wav_bytes_to_pcm24k(wav_bytes: bytes, target_rate: int = SAMPLE_RATE) -> bytes:
+    """Decode a 16-bit WAV buffer and convert to target_rate mono PCM16 (little-endian)."""
+    raw_mono, src_rate = wav_bytes_to_mono_pcm(wav_bytes)
+    if not raw_mono or src_rate == target_rate:
+        return raw_mono
+
+    mono = array("h")
+    mono.frombytes(raw_mono)
+    if sys.byteorder != "little":
+        mono.byteswap()
+
+    if len(mono) <= 1:
+        out = mono
+    else:
+        src_len = len(mono)
+        dst_len = max(1, round(src_len * target_rate / src_rate))
+        ratio = src_rate / target_rate
+        out = array("h", [0] * dst_len)
+        last = src_len - 1
+        for i in range(dst_len):
+            pos = i * ratio
+            idx = int(pos)
+            if idx >= last:
+                val = mono[last]
+            else:
+                frac = pos - idx
+                val = int(round(mono[idx] * (1.0 - frac) + mono[idx + 1] * frac))
+            out[i] = max(-32768, min(32767, val))
+
+    if sys.byteorder != "little":
+        out.byteswap()
+    return out.tobytes()
+
+
+@dataclass
+class VisionResult:
+    summary: str
+    suggested_reply: str
+
+
+class ModelAdapters:
+    """Stateless adapters for Chat, Vision, and Voice. Never touch SQLite directly."""
+
+    def __init__(self, cfg: Settings):
+        self.cfg = cfg
+        self.last_sample_rate: int = SAMPLE_RATE
+
+    def _assert_target_allowed(self, url: str, channel: str) -> None:
+        if self.cfg.provider_mode == "local" and not is_loopback_url(url):
+            raise RuntimeError(
+                f"PROVIDER_MODE=local blocks non-loopback {channel} endpoint: {url}"
+            )
+
+    def _assert_voice_target_allowed(self, url: str, provider_name: str) -> None:
+        # Both local and replay modes prohibit sending speech text to non-loopback cloud TTS endpoints
+        if self.cfg.provider_mode in ("local", "replay") and not is_loopback_url(url):
+            raise RuntimeError(
+                f"PROVIDER_MODE={self.cfg.provider_mode} blocks non-loopback {provider_name} tts endpoint: {url}"
+            )
+
+    async def generate_reply(
+        self,
+        messages: list[dict[str, str]],
+        mode: str,
+        *,
+        should_send: Callable[[], bool] | None = None,
+        on_http_request: Callable[..., object] | None = None,
+    ) -> AsyncIterator[str]:
+        if should_send and not should_send():
+            return
+
+        if self.cfg.provider_mode == "replay":
+            if on_http_request:
+                res = on_http_request(
+                    "offline:replay",
+                    {"model": "replay-scripted", "messages": messages, "stream": False},
+                    False,
+                    "replay_simulated",
+                    None,
+                    None,
+                )
+                if asyncio.iscoroutine(res):
+                    await res
+            async for sentence in text_sentences(self._replay_reply(messages, mode)):
+                yield sentence
+            return
+
+        pending = ""
+        async for token in self._chat_tokens(
+            messages, should_send=should_send, on_http_request=on_http_request
+        ):
+            sentences, pending = take_sentences(pending + token)
+            for sentence in sentences:
+                yield sentence
+        if pending.strip():
+            yield pending.strip()
+
+    async def _chat_tokens(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        should_send: Callable[[], bool] | None = None,
+        on_http_request: Callable[..., object] | None = None,
+    ) -> AsyncIterator[str]:
+        if should_send and not should_send():
+            return
+        base_url = self.cfg.effective_chat_base_url()
+        url = f"{base_url.rstrip('/')}/chat/completions"
+        self._assert_target_allowed(url, "chat")
+        headers = {"Content-Type": "application/json"}
+        if self.cfg.chat_api_key:
+            headers["Authorization"] = f"Bearer {self.cfg.chat_api_key}"
+
+        payload: dict[str, object] = {
+            "model": self.cfg.chat_model,
+            "messages": messages,
+            "temperature": 0.7,
+            "max_tokens": 180,
+            "stream": True,
+        }
+        if should_send and not should_send():
+            return
+
+        async def _notify(sent: bool, stage: str, status: int | None = None, err: str | None = None) -> None:
+            if not on_http_request:
+                return
+            res = on_http_request(url, payload, sent, stage, status, err)
+            if asyncio.iscoroutine(res):
+                await res
+
+        http_accepted = False
+        last_status: int | None = None
+        try:
+            async with httpx.AsyncClient(timeout=30.0, trust_env=not is_loopback_url(url)) as client:
+                async with client.stream("POST", url, headers=headers, json=payload) as resp:
+                    last_status = resp.status_code
+                    resp.raise_for_status()
+                    http_accepted = True
+                    # Only mark sent=True AFTER the HTTP endpoint actually accepted the request (2xx)
+                    await _notify(True, "accepted", resp.status_code, None)
+                    async for line in resp.aiter_lines():
+                        if should_send and not should_send():
+                            return
+                        if not line.startswith("data:"):
+                            continue
+                        data = line[5:].strip()
+                        if data == "[DONE]":
+                            break
+                        if data:
+                            choices = json.loads(data).get("choices", [])
+                            if choices and (token := choices[0]["delta"].get("content")):
+                                yield token
+        except Exception as exc:
+            if http_accepted:
+                # HTTP 2xx was received, then streaming/SSE decoding failed mid-body
+                await _notify(True, "stream_failed", last_status, type(exc).__name__)
+            elif isinstance(exc, httpx.HTTPStatusError):
+                # Endpoint received the request and returned an HTTP error status (e.g. 429 / 500)
+                await _notify(True, "http_error", exc.response.status_code, type(exc).__name__)
+            else:
+                # Transport / timeout failure before any HTTP response could be confirmed
+                await _notify(False, "unconfirmed", None, type(exc).__name__)
+            raise
+
+    async def summarize_private(self, previous: str, transcript: str) -> str:
+        if self.cfg.provider_mode == "replay":
+            lines = [line.strip()[:80] for line in transcript.splitlines() if line.strip()]
+            combined = "；".join(filter(None, [previous.strip(), *lines]))
+            return combined[-480:] if combined else ""
+        messages = [
+            {
+                "role": "system",
+                "content": SUMMARY_SYSTEM_PROMPT,
+            },
+            {"role": "user", "content": f"旧摘要：{previous or '（无）'}\n新增对话：\n{transcript}"},
+        ]
+        return "".join([token async for token in self._chat_tokens(messages)]).strip()
+
+    async def inspect_object(self, label: str, crop_b64: str) -> VisionResult:
+        if self.cfg.provider_mode == "replay":
+            if "杯" in label or "cup" in label.lower():
+                return VisionResult(
+                    summary="一只带猫咪图案的浅色陶瓷杯。",
+                    suggested_reply="我看到你手里的浅色猫猫杯啦，图案很可爱。",
+                )
+            return VisionResult(summary="一本书，能看到封面。", suggested_reply="你手里的书我看到了，最近在读它吗？")
+
+        if not crop_b64.strip():
+            return VisionResult(
+                summary="不确定（未收到画面）",
+                suggested_reply="我刚才没看清你拿的东西，能再靠近镜头一点给我看看吗？",
+            )
+
+        base_url = self.cfg.effective_vision_base_url()
+        url = f"{base_url.rstrip('/')}/chat/completions"
+        self._assert_target_allowed(url, "vision")
+        headers = {"Content-Type": "application/json"}
+        if self.cfg.vision_api_key:
+            headers["Authorization"] = f"Bearer {self.cfg.vision_api_key}"
+
+        payload = {
+            "model": self.cfg.vision_model,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                f"用户举起了一个物品（候选：{label}）。用一句简短客观的中文描述你确实看清的外观细节"
+                                "（颜色、材质、图案等）；如果画面模糊看不清，直接回答“不确定”，不要编造。"
+                            ),
+                        },
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": f"data:image/jpeg;base64,{crop_b64}"},
+                        },
+                    ],
+                }
+            ],
+            "max_tokens": 100,
+        }
+        async with httpx.AsyncClient(timeout=30.0, trust_env=not is_loopback_url(url)) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            detail = resp.json()["choices"][0]["message"]["content"].strip()
+            if not detail or _UNCERTAIN_VISION_RE.search(detail):
+                return VisionResult(
+                    summary=detail or "不确定",
+                    suggested_reply="画面有点模糊我没太看清，能再拿近一点吗？",
+                )
+            return VisionResult(summary=detail, suggested_reply=f"我凑近看清了，{detail}")
+
+    async def stream_voice_pcm_with_rate(
+        self, sentence: str, chunk_samples: int = 4800
+    ) -> AsyncIterator[tuple[int, str, int, int]]:
+        """Yield (sample_offset, pcm_b64, total_samples, sample_rate) per chunk without shared rate races."""
+        if self.cfg.tts_provider == "dashscope" and self.cfg.dashscope_api_key:
+            self.last_sample_rate = SAMPLE_RATE
+            offset = 0
+            async for piece in self._cosyvoice_pcm(sentence):
+                end = offset + len(piece) // 2
+                yield offset, base64.b64encode(piece).decode("ascii"), end, SAMPLE_RATE
+                offset = end
+            return
+
+        if self.cfg.tts_provider in ("openai", "jingjing") and self.cfg.tts_base_url:
+            pcm, sample_rate = await self._openai_speech_pcm(sentence)
+            self.last_sample_rate = sample_rate
+        else:
+            sample_rate = SAMPLE_RATE
+            self.last_sample_rate = SAMPLE_RATE
+            pcm = await asyncio.to_thread(synthesize_synthetic_pcm, sentence, SAMPLE_RATE)
+
+        bytes_per_chunk = chunk_samples * 2
+        offset_samples = 0
+        for start in range(0, len(pcm), bytes_per_chunk):
+            piece = pcm[start : start + bytes_per_chunk]
+            end = offset_samples + len(piece) // 2
+            yield offset_samples, base64.b64encode(piece).decode("ascii"), end, sample_rate
+            offset_samples = end
+
+    async def stream_voice_pcm(
+        self, sentence: str, chunk_samples: int = 4800
+    ) -> AsyncIterator[tuple[int, str, int]]:
+        """Backward-compatible 3-tuple PCM stream (sample_offset, pcm_b64, total_samples)."""
+        async for offset, pcm_b64, total, _rate in self.stream_voice_pcm_with_rate(
+            sentence, chunk_samples=chunk_samples
+        ):
+            yield offset, pcm_b64, total
+
+    async def _openai_speech_pcm(self, sentence: str) -> tuple[bytes, int]:
+        url = f"{self.cfg.tts_base_url.rstrip('/')}/audio/speech"
+        self._assert_voice_target_allowed(url, "openai")
+        headers = {"Content-Type": "application/json"}
+        if self.cfg.tts_api_key:
+            headers["Authorization"] = f"Bearer {self.cfg.tts_api_key}"
+        payload: dict[str, object] = {
+            "model": self.cfg.tts_model,
+            "input": sentence,
+            "voice": self.cfg.tts_voice or "auto",
+            "response_format": "wav",
+            "speed": self.cfg.tts_speed,
+        }
+        async with httpx.AsyncClient(timeout=180.0, trust_env=not is_loopback_url(url)) as client:
+            resp = await client.post(url, headers=headers, json=payload)
+            resp.raise_for_status()
+            wav_bytes = resp.content
+        return await asyncio.to_thread(wav_bytes_to_mono_pcm, wav_bytes)
+
+    async def _cosyvoice_pcm(self, sentence: str) -> AsyncIterator[bytes]:
+        self._assert_voice_target_allowed(self.cfg.tts_ws_url, "dashscope")
+        task_id = str(uuid4())
+        voice = self.cfg.effective_dashscope_voice()
+
+        def command(action: str, payload: dict) -> str:
+            return json.dumps({"header": {"action": action, "task_id": task_id, "streaming": "duplex"}, "payload": payload})
+
+        headers = {"Authorization": f"Bearer {self.cfg.dashscope_api_key}"}
+        async with connect(self.cfg.tts_ws_url, additional_headers=headers, open_timeout=15) as ws:
+            await ws.send(command("run-task", {
+                "task_group": "audio", "task": "tts", "function": "SpeechSynthesizer",
+                "model": self.cfg.tts_model, "input": {},
+                "parameters": {"text_type": "PlainText", "voice": voice,
+                               "format": "pcm", "sample_rate": SAMPLE_RATE},
+            }))
+            while True:
+                try:
+                    frame = await asyncio.wait_for(ws.recv(), timeout=30.0)
+                except asyncio.TimeoutError as exc:
+                    raise RuntimeError("CosyVoice timed out waiting for audio") from exc
+                if isinstance(frame, bytes):
+                    yield frame
+                    continue
+                header = json.loads(frame)["header"]
+                if header["event"] == "task-started":
+                    await ws.send(command("continue-task", {"input": {"text": sentence}}))
+                    await ws.send(command("finish-task", {"input": {}}))
+                elif header["event"] == "task-finished":
+                    return
+                elif header["event"] == "task-failed":
+                    raise RuntimeError(f"CosyVoice: {header.get('error_code', 'task-failed')}")
+
+    @staticmethod
+    def _extract_active_budget(messages: list[dict[str, str]]) -> str | None:
+        """Read ONLY the active budget from L1 active facts or newest user message (never stale summaries)."""
+        sys_text = messages[0]["content"] if messages else ""
+        if "你记住的私密记忆与共同经历：" in sys_text:
+            facts_block = sys_text.split("你记住的私密记忆与共同经历：", 1)[1]
+            for stop in ("\n\n更早对话摘要：", "\n\n刚才旁人短暂来过"):
+                if stop in facts_block:
+                    facts_block = facts_block.split(stop, 1)[0]
+            m = re.search(r"(?:预算|价位)[^。，\n]*?(\d+)", facts_block)
+            if m:
+                return m.group(1)
+        # Fallback: walk recent user turns newest-first so updated budgets always beat earlier turns
+        for msg in reversed(messages[1:]):
+            if msg.get("role") != "user":
+                continue
+            m = re.search(r"(?:预算|价位)[^。，\n]*?(\d+)", msg.get("content", ""))
+            if m:
+                return m.group(1)
+        return None
+
+    @staticmethod
+    def _replay_reply(messages: list[dict[str, str]], mode: str) -> str:
+        last_user = ""
+        for m in reversed(messages):
+            if m["role"] == "user":
+                last_user = m["content"]
+                break
+
+        if mode == "public":
+            if "聊什么" in last_user or "干嘛" in last_user:
+                return "嗨，你好呀！我们刚才在随便聊点日常，顺便看看桌面安排。你今天忙完啦？"
+            return "哈喽，我在呢！你们要聊点什么轻松的都可以叫我。"
+
+        sys_text = messages[0]["content"] if messages else ""
+        active_budget = ModelAdapters._extract_active_budget(messages)
+        if "视觉模型只看到了客观外观" in last_user:
+            budget_hint = f"正好贴合你最新的 {active_budget} 元预算。" if active_budget else ""
+            if "猫" in last_user or "杯" in last_user:
+                roommate_hint = "送给喜欢猫的室友很合适。" if ("室友" in sys_text or "猫" in sys_text) else "造型看着挺顺眼的。"
+                return f"我凑近看清你手里的猫猫杯啦，浅色陶瓷配小猫图案挺可爱的。{budget_hint}{roommate_hint}"
+            return f"我凑近看了看你手里的物品，挺有质感的。{budget_hint}"
+        if "刚才旁人短暂来过" in sys_text:
+            if active_budget:
+                return f"人走啦，那我们接着刚才的话题继续聊吧！按你最新的 {active_budget} 元预算，我们接着往下看？"
+            return "人走啦，那我们接着刚才被打断的话题继续聊吧，你想先从哪部分接着说？"
+        if "杯" in last_user or "礼物" in last_user or "猫" in last_user:
+            return (
+                "好呀，我记住你说的需求了。待会儿你把杯子举到镜头旁边，我凑近帮你看看花纹细节。"
+                "如果价格合适，咱们就能把这份惊喜先定下来。"
+            )
+        return "我听着呢，有我在旁边陪你。你想聊什么或者想给我看什么，直接说或者举起来就行。"

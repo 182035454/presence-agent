@@ -1,0 +1,15 @@
+.env
+.work/
+backend/data/
+backend/__pycache__/
+backend/**/__pycache__/
+backend/.pytest_cache/
+backend/.venv/
+frontend/node_modules/
+frontend/dist/
+frontend/public/mmd/*
+!frontend/public/mmd/README.md
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
