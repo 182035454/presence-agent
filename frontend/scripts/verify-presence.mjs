@@ -6,15 +6,16 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { MMDPhysics } from "three/examples/jsm/animation/MMDPhysics.js";
 import { VRMAnimationLoaderPlugin } from "@pixiv/three-vrm-animation";
 import { HeldObject, cropJpeg, gazePoint, nearFace } from "../src/vision/heldObject.ts";
-import { applyIdleArms, framePortrait, loadAvatar, relaxArms } from "../src/vrm/avatarRig.ts";
+import { applyIdleArms, applySpeakingArms, framePortrait, loadAvatar, relaxArms } from "../src/vrm/avatarRig.ts";
 import { createMmdAnimationClip, VrmaPlayer } from "../src/vrm/vrmaPlayer.ts";
+import { FirstSpeechWait } from "../src/audio/firstSpeechWait.ts";
 import { selectPortraitBodies } from "../src/vrm/pmxPhysicsProfile.ts";
 import { IdleBehavior } from "../src/vrm/idleBehavior.ts";
 import { HoldSpeech } from "../src/audio/HoldSpeech.ts";
 import { PcmPlayer } from "../src/audio/PcmPlayer.ts";
 import { TurnPerformance } from "../src/audio/turnPerformance.ts";
 import { MicroActing } from "../src/vrm/microActing.ts";
-import { VRM_MOUTH, PMX_MOUTH } from "../src/audio/lipSyncEngine.ts";
+import { VRM_MOUTH, PMX_MOUTH, mouthWeights } from "../src/audio/lipSyncEngine.ts";
 import { summarizeCutLatencies } from "../src/audio/cutMetrics.ts";
 import { applyGazeCalibration, isValidCalibration, mirrorCalibration } from "../src/vision/gazeCalibration.ts";
 import { isValidPmxHeader, probeLocalPmx } from "../src/vision/pmxProbe.ts";
@@ -211,7 +212,7 @@ test("仓库自带的 VRM 1.0 经真实加载器解析、取景和更新骨架�
     avatar.express({ ...neutral, [vowel]: 0.4 }, 0, 0);
     avatar.update(1 / 60);
     const expression = faceManager.getExpression(vowel);
-    assert.equal(expression.weight, 0.4);
+    assert.equal(expression.weight, 0.52);
     assert.ok(expression.binds.some(bind => bind.primitives?.some(mesh => mesh.morphTargetInfluences[bind.index] > 0.01)), vowel);
   }
   assert.ok(avatar.bones.leftShoulder && avatar.bones.rightShoulder);
@@ -221,7 +222,27 @@ test("仓库自带的 VRM 1.0 经真实加载器解析、取景和更新骨架�
   const face = avatar.root.getObjectsByProperty("isSkinnedMesh", true)
     .find(mesh => mesh.morphTargetDictionary?.face_happy !== undefined);
   assert.equal(face.morphTargetInfluences[face.morphTargetDictionary.face_happy], 0.12);
-  const { height, head } = framePortrait(avatar, new THREE.PerspectiveCamera(28, 1.6));
+  const vrmCamera = new THREE.PerspectiveCamera(28, 1.6);
+  const { height, head, orbit } = framePortrait(avatar, vrmCamera);
+  assert.ok(orbit < -0.12 && orbit >= -THREE.MathUtils.degToRad(12));
+  const straight = vrmCamera.clone();
+  const distance = Math.hypot(vrmCamera.position.x-head.x, vrmCamera.position.z-head.z);
+  straight.position.set(head.x,vrmCamera.position.y,head.z+distance);
+  straight.lookAt(head.x,straight.position.y,head.z);straight.updateMatrixWorld(true);
+  const gear = avatar.root.getObjectByName("robo_arm_1"), probe = new THREE.Vector3();
+  function outerEdge(camera) {
+    let x = -Infinity;
+    for(let i=0;i<gear.geometry.attributes.position.count;i++){
+      gear.getVertexPosition(i,probe).applyMatrix4(gear.matrixWorld).project(camera);
+      if(Math.abs(probe.y)<1) x=Math.max(x,probe.x);
+    }
+    return x;
+  }
+  assert.ok(outerEdge(vrmCamera) < outerEdge(straight)-.08);
+
+  const wrist = avatar.bones.rightHand.getWorldPosition(new THREE.Vector3()).project(vrmCamera);
+  assert.ok(wrist.y < -1, "Seed-san forearm attachment stays below the portrait");
+  checkRenderedVowels(avatar, "vrm");
   assert.ok(height > 1 && height < 2.5 && head.y > height * 0.7);
   const arm = avatar.bones.rightUpperArm, before = arm.quaternion.clone();
   const player = await loadBundledPlayer(t, avatar.vrm);
@@ -229,13 +250,29 @@ test("仓库自带的 VRM 1.0 经真实加载器解析、取景和更新骨架�
   assert.ok(before.angleTo(arm.quaternion) > 0.01);
 });
 
+function checkRenderedVowels(rig, format) {
+  const vowels = { aa: "あ", ih: "い", ou: "う", ee: "え", oh: "お" };
+  const neutral = { aa:0, ih:0, ou:0, ee:0, oh:0, closed:0, energy:0 };
+  for (const key of Object.keys(vowels)) {
+    rig.express({ ...neutral, [key]:0.38 }, 0, 0);
+    rig.update(0);
+    const weights = Object.keys(vowels).map(k => format === "vrm" ? rig.vrm.expressionManager.getValue(k) :
+      rig.root.morphTargetInfluences[rig.root.morphTargetDictionary[vowels[k]]]);
+    assert.ok(weights[Object.keys(vowels).indexOf(key)] >= (format==="pmx" ? .60 : .48));
+    assert.equal(weights.filter(x => x>0).length,1);
+  }
+  rig.express(neutral, 0, 0);
+}
+
 test("莉莉原版 PMX 绑定六段动捕，待机时双臂垂在躯干外，互动当帧打断托腮", { skip: !hasLocalLiliPmx }, async t => {
   const rig = await loadLili(t);
+  checkRenderedVowels(rig,"pmx");
   const mesh = rig.root, { skeleton } = mesh;
   const vowels = { aa: 0.1, ih: 0.2, ou: 0.3, ee: 0.15, oh: 0.25, energy: 1, closed: 0, activeEpoch: 1, activeTurnId: 1 };
   rig.express(vowels, 0.25, 0);
-  for (const [key, name] of Object.entries(PMX_MOUTH)) {
-    assert.equal(mesh.morphTargetInfluences[mesh.morphTargetDictionary[name]], vowels[key], name);
+  const expected = mouthWeights(vowels, "pmx");
+  for (const name of Object.values(PMX_MOUTH)) {
+    assert.equal(mesh.morphTargetInfluences[mesh.morphTargetDictionary[name]], expected[name], name);
   }
   rig.express(0.5, 0, 0);
   assert.equal(mesh.morphTargetInfluences[mesh.morphTargetDictionary["あ"]], 0.5);
@@ -385,6 +422,47 @@ function checkContacts(physics, contacts, height) {
   }
 }
 
+function checkPortraitSkin(mesh, camera) {
+  const { skinIndex, skinWeight, position } = mesh.geometry.attributes;
+  const source = mesh.geometry.userData.MMD;
+  const { rigidBodies } = selectPortraitBodies(mesh, source);
+  const active = new Set(rigidBodies.map(body => body.boneIndex));
+  const colliders = rigidBodies.filter(body => body.type === 0);
+  const originals = new Map(source.rigidBodies.map(body => [body.name, body]));
+  const canCollide = (a, b) => Boolean((a.groupTarget & (1 << b.groupIndex)) && (b.groupTarget & (1 << a.groupIndex)));
+  for (const cloth of rigidBodies.filter(body => body.type !== 0)) {
+    for (const anchor of colliders) {
+      assert.equal(canCollide(cloth, anchor), canCollide(originals.get(cloth.name), originals.get(anchor.name)),
+        `changed body contact: ${cloth.name}/${anchor.name}`);
+    }
+  }
+
+  const visible = { veil: 0, cuff: 0, hair: 0 };
+  const point = new THREE.Vector3();
+  let maxSkirtY = -Infinity;
+  for (let i = 0; i < position.count; i++) {
+    let slot = 0;
+    for (let j = 1; j < 4; j++) {
+      if (skinWeight.getComponent(i, j) > skinWeight.getComponent(i, slot)) slot = j;
+    }
+    const id = skinIndex.getComponent(i, slot);
+    const name = mesh.skeleton.bones[id].name;
+    const family = /スカート/.test(name) ? "skirt" : /头纱/.test(name) ? "veil"
+      : /袖AA/.test(name) ? "cuff" : /Hair/.test(name) ? "hair" : undefined;
+    if (!family) continue;
+    mesh.getVertexPosition(i, point).applyMatrix4(mesh.matrixWorld).project(camera);
+    if (Math.abs(point.x) > 1) continue;
+    if (family === "skirt") {
+      maxSkirtY = Math.max(maxSkirtY, point.y);
+    } else if (Math.abs(point.y) <= 1) {
+      assert.ok(active.has(id), "visible cloth lacks physical support: " + name);
+      visible[family]++;
+    }
+  }
+  assert.ok(maxSkirtY < -1.04, "skirt reaches portrait, y=" + maxSkirtY);
+  assert.ok(Object.values(visible).every(count => count > 0), JSON.stringify(visible));
+}
+
 test("莉莉真实 Ammo 物理分档，近景保留头发头纱袖口，全量保留裙摆，销毁后无原生对象", { skip: !hasLocalLiliPmx }, async t => {
   const requests = await serveAmmo(t);
   for (const profile of ["portrait", "full"]) await t.test(profile, async t => {
@@ -400,7 +478,11 @@ test("莉莉真实 Ammo 物理分档，近景保留头发头纱袖口，全量�
     relaxArms(rig);
     const mesh = rig.root, player = await loadBundledPlayer(t, mesh), mmd = mesh.geometry.userData.MMD, stats = rig.physicsStats;
     assert.equal(stats.profile, profile);
-    const { height } = framePortrait(rig, new THREE.PerspectiveCamera(28, 1.6));
+    const camera = new THREE.PerspectiveCamera(28, 1.65);
+    const { height } = framePortrait(rig, camera);
+    if (profile === "portrait") checkPortraitSkin(mesh, camera);
+    const actor = new MicroActing("pmx");
+    actor.beginTurn(1,1);
     const cloth = ["Bone_Hair013_L", "头纱_10_3", "左袖AA_0_3", "スカート_0_10"].map(name => {
       const b = mesh.skeleton.getBoneByName(name);
       return { b, bind: b.quaternion.clone(), previous: b.quaternion.clone(), pos: b.position.clone(), maxStep: 0, swing: 0, path: 0 };
@@ -411,6 +493,13 @@ test("莉莉真实 Ammo 物理分档，近景保留头发头纱袖口，全量�
     const contacts = new Set();
     for (let i = 0; i < (profile === "portrait" ? 300 : 75); i++) {
       player.update(1 / 60, true);
+      if (i % 60 === 5) actor.cue({epoch:1,turnId:1,action:i%120===5?"emphasize":"explain",accentSec:i/60+.2});
+      const pose = actor.sample(i/60);
+      const joints = [rig.bones.rightShoulder,rig.bones.rightUpperArm,rig.bones.rightLowerArm,rig.bones.chest];
+      const beforeBeat = joints.map(b => b.quaternion.clone());
+      applySpeakingArms(rig,pose.upperBody);
+      rig.bones.chest.rotateX(pose.upperBody.chestPitch);
+      rig.bones.head.rotation.x = pose.eyeHead.headPitch;
       rig.bones.head.rotation.y = i < 30 ? 0.25 : 0.25 * Math.cos((i - 30) * 0.035);
       rig.update(i === 0 ? 0.2 : 1 / 60);
       for (const v of cloth) {
@@ -431,6 +520,7 @@ test("莉莉真实 Ammo 物理分档，近景保留头发头纱袖口，全量�
           checkContacts(physics, contacts, height);
         }
       }
+      for (let j=0;j<joints.length;j++) joints[j].quaternion.copy(beforeBeat[j]);
     }
     assert.equal(stats.totalRigidBodies, mmd.rigidBodies.length);
     assert.equal(stats.totalConstraints, mmd.constraints.length);
@@ -870,4 +960,21 @@ test("私聊按住说话只启动设备端识别", () => {
   assert.ok(recording.start(Local, assert.fail, assert.fail, undefined, true));
   assert.equal(starts, 1);
   recording.cancel();
+});
+
+test("首音等待满三秒显示准备状态，首句、替换、未获轮次号时打断及跨 epoch 切换均取消旧提示", t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const states=[], wait=new FirstSpeechWait(phase=>states.push(phase));
+  wait.start(1,3);t.mock.timers.tick(2999);assert.equal(states.at(-1),"thinking");
+  wait.start(1,4);t.mock.timers.tick(1);assert.equal(states.at(-1),"thinking");
+  t.mock.timers.tick(2999);assert.equal(states.at(-1),"preparing");wait.clear();
+  assert.equal(states.at(-1),"idle");
+  wait.start(1,4);assert.ok(wait.interrupt(1));t.mock.timers.tick(3010);
+  assert.equal(states.at(-1),"idle");assert.ok(!wait.takeCancelledTurn(1,4));assert.ok(!wait.takeCancelledTurn(2,5));
+  assert.ok(wait.takeCancelledTurn(1,5));assert.ok(!wait.takeCancelledTurn(1,5));
+  wait.start(1,5);wait.interrupt(1);wait.start(1,5);wait.interrupt(1);wait.start(1,5);
+  assert.ok(wait.takeCancelledTurn(1,6));assert.ok(!wait.takeCancelledTurn(1,6));assert.ok(wait.takeCancelledTurn(1,7));
+  assert.equal(states.at(-1),"thinking");t.mock.timers.tick(3000);assert.equal(states.at(-1),"preparing");
+  wait.clear();wait.start(2,0);assert.ok(!wait.interrupt(1));wait.clear();
+  t.mock.timers.tick(5000);assert.equal(states.at(-1),"idle");
 });

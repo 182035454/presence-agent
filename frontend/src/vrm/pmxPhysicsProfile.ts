@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { getMmdBones, portraitBottomY } from "./avatarRig.ts";
+import { getMmdBones, portraitBottomY, portraitFov } from "./avatarRig.ts";
 
 export type MmdPhysicsProfile = "portrait" | "full" | "off";
 export interface PhysicsStats {
@@ -16,6 +16,8 @@ interface Body {
   position: [number, number, number];
   rotation: [number, number, number];
   type: number;
+  groupIndex: number;
+  groupTarget: number;
   positionDamping: number;
   rotationDamping: number;
   restitution: number;
@@ -33,9 +35,13 @@ export function selectPortraitBodies(mesh: THREE.SkinnedMesh, { rigidBodies, con
   if (!mesh.geometry.boundingBox) mesh.geometry.computeBoundingBox();
   const bounds = mesh.geometry.boundingBox!;
   const height = Math.max(bounds.max.y - bounds.min.y, 0.001);
-  const headY = point(frame.head)?.y ?? bounds.min.y + height * 0.89;
-  const bottom = portraitBottomY(headY, height);
-  const chestY = point(frame.upperChest ?? frame.chest)?.y ?? headY - height * 0.16;
+  const head = point(frame.head);
+  const headY = head?.y ?? bounds.min.y + height * 0.89;
+  const chest = point(frame.upperChest ?? frame.chest);
+  const chestY = chest?.y ?? headY - height * 0.16;
+  const bottom = portraitBottomY(headY, height, chest?.y);
+  const slope = Math.tan(THREE.MathUtils.degToRad(portraitFov / 2));
+  const restArms = new Map<THREE.Object3D, { pivot: THREE.Vector3; rotation: THREE.Quaternion }>();
   const regions = new Map<THREE.Object3D, { region: Region; point: THREE.Vector3 }>();
   function mark(bone: THREE.Bone | undefined, region: Region) {
     if (bone) regions.set(bone, { region, point: point(bone)! });
@@ -44,23 +50,39 @@ export function selectPortraitBodies(mesh: THREE.SkinnedMesh, { rigidBodies, con
   mark(frame.chest, "chest"); mark(frame.upperChest, "chest");
   mark(frame.head, "head"); mark(frame.neck, "head");
   for (const side of ["left", "right"] as const) {
-    for (const part of ["Shoulder", "UpperArm", "LowerArm", "Hand"] as const) mark(frame[`${side}${part}`], "arm");
+    const arm = point(frame[`${side}UpperArm`]), elbow = point(frame[`${side}LowerArm`]);
+    const down = new THREE.Vector3(side === "left" ? 0.2 : -0.2, -1, 0.08).normalize();
+    const rest = arm && elbow && { pivot: arm, rotation: new THREE.Quaternion()
+      .setFromUnitVectors(elbow.sub(arm).normalize(), down) };
+    for (const part of ["Shoulder", "UpperArm", "LowerArm", "Hand"] as const) {
+      const bone = frame[`${side}${part}`];
+      mark(bone, "arm");
+      if (bone && rest) restArms.set(bone, rest);
+    }
   }
 
   // Retain the head cloth down to the chest and the proximal part of each sleeve.
   // A wrist-mounted cuff has its own arm anchor, even if it hangs below the chest.
   // The waist often owns an entire skirt lattice despite its first row being on screen.
-  const center = new THREE.Vector3();
+  const center = new THREE.Vector3(), posed = new THREE.Vector3();
   const eligible = rigidBodies.map(body => {
     center.fromArray(body.position);
     const bone = bones[body.boneIndex];
     if (bone) center.applyMatrix4(bind[body.boneIndex]);
-    let attachment;
-    for (let node: THREE.Object3D | null = bone; node && !attachment; node = node.parent) attachment = regions.get(node);
+    let anchor: THREE.Object3D | null = bone;
+    while (anchor && !regions.has(anchor)) anchor = anchor.parent;
+    const attachment = anchor && regions.get(anchor);
+    posed.copy(center);
+    const armRest = anchor && restArms.get(anchor);
+    if (armRest) posed.sub(armRest.pivot).applyQuaternion(armRest.rotation).add(armRest.pivot);
+    // A rear veil is visible lower than a front sleeve. Pad the frustum for its
+    // thickness, breathing and speaking gestures, before pruning disconnected links.
+    const padding = attachment?.region === "arm" ? (armRest ? 0.025 : 0.068) : 0.045;
+    const softFloor = bottom + (posed.z - (head?.z ?? 0)) * slope - height * padding;
     if (body.type === 0) return !!(bone && regions.has(bone)) ||
       center.y >= (attachment ? bottom : chestY - 0.04 * height);
-    if (center.y < bottom || !bone) return false;
-    if (attachment?.region === "arm") return center.distanceToSquared(attachment.point) <= (height * 0.13) ** 2;
+    if (posed.y < softFloor || !bone) return false;
+    if (attachment?.region === "arm" || attachment?.region === "head") return true;
     if (attachment?.region === "spine") return center.y >= chestY + 0.025 * height;
     if (attachment?.region === "chest") return center.y >= chestY && center.distanceToSquared(attachment.point) <= (height * 0.12) ** 2;
     return center.y >= chestY - 0.005 * height;
@@ -91,5 +113,24 @@ export function selectPortraitBodies(mesh: THREE.SkinnedMesh, { rigidBodies, con
     return a === undefined || b === undefined || a === b || (!bodies[a].type && !bodies[b].type)
       ? [] : [{ ...joint, rigidBodyIndex1: a, rigidBodyIndex2: b }];
   });
-  return { rigidBodies: bodies, constraints: joints };
+  return { rigidBodies: portraitCollisionGroups(bodies), constraints: joints };
+}
+
+// PMX can share a collision group between cloth and the body. Give each role its
+// own Bullet bits so springs govern cloth and every authored body contact survives.
+function portraitCollisionGroups(bodies: Body[]): Body[] {
+  const anchors = [...new Set(bodies.filter(b => b.type === 0).map(b => b.groupIndex))];
+  const cloth = [...new Set(bodies.filter(b => b.type !== 0).map(b => b.groupIndex))];
+  if (anchors.length + cloth.length > 16) return bodies;
+  function mask(original: number, groups: number[], offset: number) {
+    return groups.reduce((bits, group, i) => (original & (1 << group)) ? bits | (1 << (offset + i)) : bits, 0);
+  }
+  return bodies.map(body => {
+    const fixed = body.type === 0;
+    return {
+      ...body,
+      groupIndex: fixed ? anchors.indexOf(body.groupIndex) : anchors.length + cloth.indexOf(body.groupIndex),
+      groupTarget: fixed ? mask(body.groupTarget, cloth, anchors.length) : mask(body.groupTarget, anchors, 0),
+    };
+  });
 }

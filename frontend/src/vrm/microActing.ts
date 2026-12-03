@@ -14,7 +14,7 @@ export interface Attention {gazeYaw?:number; gazePitch?:number; voiceActive?:boo
 export interface ActingCalibration {eye:number; head:number; chest:number; arms:number; ambient:number}
 export const ACTING_CALIBRATION:Readonly<Record<'vrm'|'pmx',Readonly<ActingCalibration>>>={
   vrm:{eye:1,head:1,chest:1,arms:1,ambient:1},
-  pmx:{eye:.82,head:.9,chest:.74,arms:.68,ambient:.82},
+  pmx:{eye:.82,head:.92,chest:.87,arms:.82,ambient:.82},
 };
 export interface ActingFrame {
   state:ActingState; phase:BeatPhase; activeGesture:Gesture|null;
@@ -26,14 +26,14 @@ export interface ActingFrame {
   ambient:{breathMeters:number;blink:number};
 }
 const body=(q:number,c:ActingCalibration):ActingFrame['upperBody']=>({
-  chestPitch:q*.056*c.chest,chestYaw:q*.032*c.chest,rightShoulderRoll:-q*.042*c.arms,
-  rightArmPitch:q*.115*c.arms,rightElbowFlex:q*.19*c.arms,
+  chestPitch:q*.078*c.chest,chestYaw:q*.045*c.chest,rightShoulderRoll:-q*.063*c.arms,
+  rightArmPitch:q*.168*c.arms,rightElbowFlex:q*.26*c.arms,
 });
 const smooth=(u:number)=>{u=Math.max(0,Math.min(1,u));return u*u*(3-2*u);};
 const validId=(x:number)=>Number.isSafeInteger(x)&&x>=0;
 const limit=(v:number|undefined,max:number)=>Number.isFinite(v)?Math.min(max,Math.max(-max,v!)):0;
 const beat={
-  explain:{lead:.24,tail:.42,size:.64},
+  explain:{lead:.24,tail:.42,size:.72},
   emphasize:{lead:.19,tail:.32,size:1},
 };
 export class MicroActing {
@@ -103,7 +103,7 @@ export class MicroActing {
     this.time=now;
     let state:ActingState=this.mode,phase:BeatPhase='idle',activeGesture:Gesture|null=null,q=0;
     if(this.recoil) {
-      const u=(now-this.recoil.at)/.14;
+      const u=now>=this.recoil.at+.14 ? 1 : (now-this.recoil.at)/.14;
       if(u<1){q=this.recoil.amplitude*(1-smooth(u));state='interrupt_recoil';phase='recovery';}
       else this.recoil=null;
     } else if(this.gesture) {
@@ -135,7 +135,7 @@ export class MicroActing {
     const blink=blinkCycle>3.82 && blinkCycle<3.98?Math.sin(Math.PI*(blinkCycle-3.82)/.16)**2:0;
     return {state,phase,activeGesture,mouth:{owner:'lipSync'},
       eyeHead:{gazeYaw:this.gazeYaw*this.c.eye,gazePitch:this.gazePitch*this.c.eye,
-        headYaw:this.gazeYaw*.18*this.c.head,headPitch:q*.019*this.c.head},
+        headYaw:(this.gazeYaw*.18+q*.013)*this.c.head,headPitch:q*.034*this.c.head},
       upperBody:body(q,this.c),
       ambient:{breathMeters:.0015*Math.sin(now*2*Math.PI/4.1)*this.c.ambient,blink:Math.min(1,blink*this.c.ambient)}};
   }

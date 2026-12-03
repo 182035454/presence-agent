@@ -78,7 +78,7 @@ async function mmdRig(mesh: THREE.SkinnedMesh, profile: MmdPhysicsProfile = "por
           const index = morphs.get(key);
           if (index !== undefined) mesh.morphTargetInfluences![index] = 0;
         }
-        if (mouthIndex !== undefined) mesh.morphTargetInfluences![mouthIndex] = THREE.MathUtils.clamp(mouth, 0, 1);
+        if (mouthIndex !== undefined) mesh.morphTargetInfluences![mouthIndex] = THREE.MathUtils.clamp(Number.isFinite(mouth) ? mouth : 0, 0, 1);
       } else {
         for (const [key, weight] of Object.entries(mouthWeights(mouth, "pmx"))) {
           const index = key === "あ" ? mouthIndex : morphs.get(key);
@@ -140,8 +140,9 @@ export async function loadAvatar(source: AvatarSource, lookTarget: THREE.Object3
     dispose() { VRMUtils.deepDispose(vrm.scene); },
     express(mouth, blink, happy) {
       if (typeof mouth === "number") {
-        expressions?.setValue("aa", mouth);
-        expressions?.setValue("ih", mouth * 0.25);
+        const open = THREE.MathUtils.clamp(Number.isFinite(mouth) ? mouth : 0, 0, 1);
+        expressions?.setValue("aa", open);
+        expressions?.setValue("ih", open * 0.25);
         if (usingVowels) for (const key of ["ou", "ee", "oh"]) expressions?.setValue(key, 0);
       } else {
         for (const [key, weight] of Object.entries(mouthWeights(mouth, "vrm"))) expressions?.setValue(key, weight);
@@ -196,6 +197,16 @@ function rotateFromRest(rest: ArmRest | undefined, angle: number) {
   if (rest) rest.bone.quaternion.copy(rest.rotation).multiply(deltaRotation.setFromAxisAngle(rest.axis, angle));
 }
 
+// Add one speech beat to the current mocap pose. VrmStage restores that pose after drawing.
+export function applySpeakingArms(rig: AvatarRig, body: { rightShoulderRoll: number; rightArmPitch: number; rightElbowFlex: number }) {
+  for (const [joint, angle] of [
+    ["rightShoulder", -body.rightShoulderRoll], ["rightUpperArm", body.rightArmPitch], ["rightLowerArm", body.rightElbowFlex],
+  ] as const) {
+    const rest = rig.rest?.[joint];
+    if (rest && angle) rest.bone.quaternion.multiply(deltaRotation.setFromAxisAngle(rest.axis, angle));
+  }
+}
+
 export function applyIdleArms({ rest }: AvatarRig, shoulderLift: number, rightArmLift: number, rightElbowBend: number) {
   rotateFromRest(rest?.leftShoulder, shoulderLift);
   rotateFromRest(rest?.rightShoulder, shoulderLift);
@@ -210,22 +221,37 @@ function measurePortrait(rig: AvatarRig) {
   const head = rig.bones.head?.getWorldPosition(new THREE.Vector3()) ?? new THREE.Vector3(
     (box.min.x + box.max.x) / 2, box.min.y + height * 0.89, (box.min.z + box.max.z) / 2,
   );
-  return { head, height, crownY: box.max.y };
+  const chest = rig.bones.upperChest ?? rig.bones.chest;
+  const chestY = chest?.getWorldPosition(new THREE.Vector3()).y;
+  // A small orbit places asymmetric backpack attachments behind the shoulder.
+  const side = (box.max.x + box.min.x - 2 * head.x) / height;
+  const rear = (2 * head.z - box.min.z - box.max.z) / height;
+  const orbit = rig.vrm ? -Math.sign(side) * THREE.MathUtils.degToRad(12) *
+    THREE.MathUtils.smoothstep(Math.abs(side), 0.06, 0.16) * THREE.MathUtils.smoothstep(rear, 0.04, 0.13) : 0;
+  return { head, height, crownY: box.max.y, chestY, orbit };
 }
 
-export const portraitBottomY = (headY: number, height: number) => headY - height * 0.49;
+// At the head plane. A known upper torso keeps waist-mounted clothing below the shot.
+export function portraitBottomY(headY: number, height: number, chestY?: number) {
+  const base = headY - height * 0.31;
+  return chestY === undefined ? base : Math.max(base, Math.min(headY - height * 0.13, chestY - height * 0.002));
+}
+export const portraitFov = 28;
 
 export function framePortrait(rig: AvatarRig, camera: THREE.PerspectiveCamera, portrait = measurePortrait(rig)) {
   const { head, height, crownY } = portrait;
-  const top = crownY + height * 0.07;
-  const bottom = portraitBottomY(head.y, height);
-  const centerY = (top + bottom) / 2;
-  const halfHeight = Math.max((top - bottom) / 2, height * 0.30 / camera.aspect);
+  const top = crownY + height * 0.05;
+  const bottom = portraitBottomY(head.y, height, portrait.chestY);
+  const vertical = (top - bottom) / 2;
+  const shoulderRoom = height * 0.17 / Math.max(camera.aspect, 0.1);
+  const halfHeight = Math.max(vertical, Math.min(shoulderRoom, vertical * 1.08));
+  const centerY = bottom + halfHeight;
   const distance = halfHeight / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
-  camera.position.set(head.x, centerY, head.z + distance);
+  camera.position.set(head.x + distance * Math.sin(portrait.orbit), centerY, head.z + distance * Math.cos(portrait.orbit));
   camera.near = distance / 100;
   camera.far = distance + height * 5;
   camera.lookAt(head.x, centerY, head.z);
   camera.updateProjectionMatrix();
+  camera.updateMatrixWorld(true);
   return portrait;
 }

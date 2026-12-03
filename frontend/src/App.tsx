@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { summarizeCutLatencies } from "./audio/cutMetrics";
+import { FirstSpeechWait, type SpeechWaitPhase } from "./audio/firstSpeechWait";
 import { PcmPlayer } from "./audio/PcmPlayer";
 import { TurnPerformance } from "./audio/turnPerformance";
 import { useHoldSpeech } from "./audio/useHoldSpeech";
@@ -66,6 +67,10 @@ export default function App() {
 
   const [messages, setMessages] = useState<ChatBubble[]>([]);
   const [liveSubtitle, setLiveSubtitle] = useState<string>("");
+  const chatLogRef = useRef<HTMLDivElement>(null);
+  const [waitPhase, setWaitPhase] = useState<SpeechWaitPhase>("idle");
+  const [firstSpeech] = useState(() => new FirstSpeechWait(setWaitPhase));
+  const waitingForSpeech = waitPhase !== "idle";
   const [turnError, setTurnError] = useState<string>("");
   const [audioBlocked, setAudioBlocked] = useState<boolean>(false);
   const [speaking, setSpeaking] = useState(false);
@@ -103,19 +108,35 @@ export default function App() {
     return true;
   }, []);
 
-  const clearPlaybackUi = useCallback(() => {
+  const clearPlaybackUi = useCallback((replacingRequest = false) => {
+    if (replacingRequest) firstSpeech.finish();
+    else firstSpeech.clear();
     pendingSegmentsRef.current.clear();
     setLiveSubtitle("");
     setSpeaking(false);
-  }, []);
+  }, [firstSpeech]);
   const [performanceTrack] = useState(() => new TurnPerformance(() => playerRef.current, event => {
     minAcceptedTurnIdRef.current = Math.max(minAcceptedTurnIdRef.current, event.turn_id);
     clearPlaybackUi();
     send({ ...event });
   }));
+  const stopWaitingTurn = useCallback((epoch: number, turn: number) => {
+    if (!firstSpeech.takeCancelledTurn(epoch, turn)) return false;
+    minAcceptedTurnIdRef.current = Math.max(minAcceptedTurnIdRef.current, turn);
+    playerRef.current?.stopTurn(turn);
+    send({ type: "turn.interrupt", mode_epoch: epoch, turn_id: turn });
+    return true;
+  }, [firstSpeech, send]);
   const interrupt = useCallback(() => {
-    if (isControllerRef.current) performanceTrack.manualInterrupt(epochRef.current);
-  }, [performanceTrack]);
+    if (!isControllerRef.current) return;
+    const epoch = epochRef.current;
+    if (firstSpeech.interrupt(epoch)) {
+      performanceTrack.cancel();
+      stopWaitingTurn(epoch, Math.max(lastKnownTurnIdRef.current, playerRef.current?.currentTurnId ?? 0));
+    } else {
+      performanceTrack.manualInterrupt(epoch);
+    }
+  }, [firstSpeech, stopWaitingTurn, performanceTrack]);
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !event.repeat && !event.isComposing) interrupt();
@@ -150,14 +171,15 @@ export default function App() {
     minAcceptedTurnIdRef.current = invalidatedFloor;
     performanceTrack.cancel();
     playerRef.current?.stopActive(invalidatedFloor);
-    clearPlaybackUi();
+    clearPlaybackUi(true);
     playerRef.current?.unlock();
     if (!send({ type: "user.message", text, mode_epoch: epoch })) return false;
+    firstSpeech.start(epoch, invalidatedFloor);
     performanceTrack.waitForSpeech();
     const mode = modeRef.current;
     setMessages((prev) => [...prev, { id: crypto.randomUUID(), role: "user", text, mode }]);
     return true;
-  }, [send, clearPlaybackUi, interrupt, performanceTrack]);
+  }, [send, clearPlaybackUi, interrupt, performanceTrack, firstSpeech]);
 
   const speech = useHoldSpeech(sendText);
   const startSpeech = () => {
@@ -293,6 +315,7 @@ export default function App() {
         const key = `${epoch}-${turnId}-${segmentId}`;
         const seg = pendingSegmentsRef.current.get(key);
         if (!seg || epoch !== epochRef.current || seg.mode !== modeRef.current) return;
+        firstSpeech.clear();
         performanceTrack.phrase({ mode_epoch: epoch, turn_id: turnId }, seg.mode, seg.text, startTime);
         setSpeaking(true);
         setLiveSubtitle(seg.text);
@@ -351,11 +374,9 @@ export default function App() {
         const modeChanged = modeRef.current !== msg.mode || epochRef.current !== msg.mode_epoch;
         if (modeChanged) {
           performanceTrack.cancel(epochRef.current);
-          setSpeaking(false);
+          clearPlaybackUi();
           cancelSpeech();
           endObject();
-          pendingSegmentsRef.current.clear();
-          setLiveSubtitle("");
           setInput("");
           setTurnError("");
           if (msg.mode === "public") {
@@ -366,11 +387,12 @@ export default function App() {
         modeRef.current = msg.mode;
         epochRef.current = msg.mode_epoch;
         player.syncEpoch(msg.mode_epoch);
+        if (nextIsCtrl) stopWaitingTurn(msg.mode_epoch, msg.turn_id);
         setSnapshot(msg);
         return;
       }
       if (msg.type === "control.denied") {
-        if (msg.action === "user.message") performanceTrack.listen();
+        if (msg.action === "user.message") { firstSpeech.clear(); performanceTrack.listen(); }
         setTurnError(
           msg.reason === "controller_online"
             ? "已有在线主控标签页正在运行，当前标签页保持旁观状态。"
@@ -414,6 +436,7 @@ export default function App() {
       interactionTick.current++;
       if (msg.type === "segment.begin") {
         if (msg.mode !== modeRef.current) return;
+        if (!msg.obs_id && stopWaitingTurn(msg.mode_epoch, msg.turn_id)) return;
         if (typeof msg.turn_id === "number" && msg.turn_id > lastKnownTurnIdRef.current) {
           lastKnownTurnIdRef.current = msg.turn_id;
         }
@@ -446,6 +469,7 @@ export default function App() {
     };
 
     return () => {
+      firstSpeech.clear();
       ws.onclose = null;
       ws.onmessage = null;
       performanceTrack.cancel();
@@ -453,7 +477,7 @@ export default function App() {
       playerRef.current = null;
       ws.close();
     };
-  }, [cancelSpeech, endObject, objectVisible, purgePrivateUi, send, performanceTrack, clearPlaybackUi]);
+  }, [cancelSpeech, endObject, objectVisible, purgePrivateUi, send, performanceTrack, clearPlaybackUi, firstSpeech, stopWaitingTurn]);
 
   const sendMessage = (textOverride?: string) => {
     if (sendText(textOverride ?? input, epochRef.current) && !textOverride) setInput("");
@@ -567,6 +591,21 @@ export default function App() {
   const visibleMessages = messages.filter((m) =>
     snapshot.mode === "public" || !isController ? m.mode === "public" : true
   );
+  const lastVisibleMessage = visibleMessages.at(-1)?.id;
+  useLayoutEffect(() => {
+    const log = chatLogRef.current;
+    if (!log) return;
+    const scrollToLatest = () => { log.scrollTop = log.scrollHeight; };
+    scrollToLatest();
+    const size = new ResizeObserver(scrollToLatest);
+    size.observe(log);
+    return () => size.disconnect();
+  }, [lastVisibleMessage, snapshot.mode_epoch, isController]);
+
+  const localVoice = /jingjing|local/i.test(snapshot.endpoints?.tts_provider ?? "");
+  const waitText = waitPhase === "preparing"
+    ? localVoice ? "本地语音准备中，请稍候…" : "语音准备中，请稍候…"
+    : "思考中…";
   const publicReqPayload = snapshot.last_public_request_payload;
   const publicReqStage = String(publicReqPayload?.stage ?? "");
   const publicReqStatus = publicReqPayload?.http_status;
@@ -598,6 +637,8 @@ export default function App() {
         readInteraction={readInteraction}
         performanceTrack={performanceTrack}
         source={source}
+        subtitle={liveSubtitle || (waitingForSpeech ? waitText : "")}
+        waitingForSpeech={waitingForSpeech}
       />
 
       {/* Top minimal bar */}
@@ -727,7 +768,7 @@ export default function App() {
                 <button type="button" className="mini-btn" onClick={() => setCutSamples([])}>清空</button>
               </>
             ) : (
-              "（触发探头停声后自动累计）"
+              "0 次（触发探头停声后自动累计）"
             )}
           </div>
           {snapshot.mode === "private" && snapshot.has_suspended && (
@@ -757,9 +798,6 @@ export default function App() {
         )}
         {faceState.error && <div className="cam-error">{faceState.error}</div>}
       </div>
-
-      {/* Live subtitle */}
-      {liveSubtitle && <div className="subtitle-bar">{liveSubtitle}</div>}
 
       {/* Bottom interaction dock */}
       <footer className="chat-dock">
@@ -811,8 +849,8 @@ export default function App() {
           )}
         </div>
 
-        <div className="chat-log">
-          {visibleMessages.slice(-5).map((m) => (
+        <div className="chat-log" ref={chatLogRef} role="log" aria-label="聊天记录">
+          {visibleMessages.map((m) => (
             <div key={m.id} className={`bubble ${m.role}`}>
               <span className="bubble-role">{m.role === "user" ? "你" : "她"}</span>
               <span>{m.text}</span>
@@ -829,15 +867,15 @@ export default function App() {
         >
           <input
             value={input}
-            onChange={(e) => { performanceTrack.listen(); interactionTick.current++; setInput(e.target.value); }}
-            onCompositionUpdate={() => { performanceTrack.listen(); interactionTick.current++; }}
+            onChange={(e) => { if (!waitingForSpeech) performanceTrack.listen(); interactionTick.current++; setInput(e.target.value); }}
+            onCompositionUpdate={() => { if (!waitingForSpeech) performanceTrack.listen(); interactionTick.current++; }}
             placeholder={
               snapshot.mode === "private"
                 ? "私聊输入（按回车发送，播报中探头会立刻停声）..."
                 : "公开模式输入（私密记忆已隔离）..."
             }
           />
-          {speaking && isController && <button type="button" className="warn-btn" onClick={interrupt} title="Esc">打断</button>}
+          {(speaking || waitingForSpeech) && isController && <button type="button" className="warn-btn" onClick={interrupt} title="Esc">打断</button>}
           <button
             type="button"
             className="hold-speech"

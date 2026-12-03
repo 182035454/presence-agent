@@ -86,6 +86,7 @@ function synth(sentence, score, rate, variant) {
 test('20 Mandarin scores at each native rate, measured at render frames on the audible timeline',t=>{
   for(const rate of [24000,32000]) {
     const errors=[], closureErrors=[];
+    const rendered = {vrm: [], pmx: []};
     let missing=0,cutCount=0;
     for(const [i,[sentence,score]] of corpus.entries()) {
       const e=new LipSyncEngine(), {pcm,marks,pauses}=synth(sentence,score,rate,i);
@@ -116,6 +117,25 @@ test('20 Mandarin scores at each native rate, measured at render frames on the a
         if(time<-.005 || pauses.some(p=>time>p+.065 && time<p+.115)) assert.ok(zeroMouth(f));
         frames.push({time,f});
       }
+      for (const format of ['vrm', 'pmx']) {
+        const map = format === 'vrm' ? VRM_MOUTH : PMX_MOUTH;
+        const changes = [];
+        let previous;
+        for (const { time, f } of frames) {
+          const weights = mouthWeights(f, format);
+          const dominant = names.reduce((a,b) => weights[map[a]] > weights[map[b]] ? a : b);
+          const closed = f.closed >= .50 && Math.max(...Object.values(weights)) < .21;
+          const label = closed ? 'closed' : weights[map[dominant]] >= .21 ? dominant : null;
+          if (label && label !== previous) changes.push({ t:time, k:label });
+          previous = label;
+        }
+        let used = -1;
+        for (const mark of marks.filter(m => m.t + .06 < cut)) {
+          const next = changes.findIndex((x,j) => j > used && x.k === mark.k && x.t >= mark.t-.034 && x.t <= mark.t+.135);
+          assert.ok(next >= 0, format + ' ' + sentence + ' missing visible ' + mark.k);
+          rendered[format].push(Math.abs(changes[next].t-mark.t)*1000); used=next;
+        }
+      }
       const observed=[];
       let prior=null;
       for(const {time,f} of frames) {
@@ -136,6 +156,9 @@ test('20 Mandarin scores at each native rate, measured at render frames on the a
     }
     t.diagnostic(JSON.stringify({rate,sentences:corpus.length,keypoints:errors.length,mouthP95ms:p95(errors),
       closures:closureErrors.length,closureP95ms:p95(closureErrors),missing,midSentenceCuts:cutCount}));
+    for (const [format,values] of Object.entries(rendered)) {
+      assert.ok(p95(values) <= 100); t.diagnostic(JSON.stringify({rate,format,renderedKeypoints:values.length,renderedP95ms:p95(values)}));
+    }
     assert.equal(missing,0); assert.ok(p95(errors)<=100); assert.equal(cutCount,1);
   }
 });
@@ -191,7 +214,7 @@ test('actual shoulder/chest trajectories peak near accent and withdraw on cut',t
     assert.equal(recoil.upperBody.chestPitch,at.upperBody.chestPitch);
     if(!actor.cue(later)) rejected++;
     const halfway=actor.sample(4.07); assert.ok(halfway.upperBody.chestPitch<at.upperBody.chestPitch);
-    const end=actor.sample(4.18);
+    const end=actor.sample(4.14);
     residual+=Object.values(end.upperBody).filter(v=>v!==0).length;
     assert.equal(end.state,'listen');
   }
@@ -247,4 +270,30 @@ test('epoch cut also blocks later turn-start callbacks from that epoch',()=>{
   assert.equal(a.beginTurn(3,8),false); assert.ok(a.beginTurn(4,1));
   a.cancel(3);
   assert.ok(a.cue({epoch:4,turnId:1,action:'emphasize',accentSec:1}));
+});
+
+test('visual vowels lift quiet speech, preserve identity, share one bounded opening, and seal instantly', () => {
+  const muted={aa:0,ih:0,ou:0,ee:0,oh:0,closed:0,energy:.4};
+  for (const [format,map] of [['pmx', PMX_MOUTH], ['vrm',VRM_MOUTH]]) {
+    for(const k of names) {
+      const w=mouthWeights({...muted,[k]:.38},format);
+      assert.ok(w[map[k]] >= (format==='pmx'?.60:.48));
+      for(const other of names.filter(x=>x!==k))assert.equal(w[map[other]],0);
+    }
+    const mixed=mouthWeights({...muted,aa:.3,ih:.09},format);
+    assert.ok(mixed[map.aa]/mixed[map.ih]>.3/.09);
+    const extreme=mouthWeights({...muted,aa:2,ih:1,ee:NaN,oh:Infinity},format);
+    assert.ok(Object.values(extreme).every(v=>Number.isFinite(v)&&v>=0&&v<=1));
+    assert.ok(Object.values(extreme).reduce((a,b)=>a+b,0)<=.93);
+    for(const f of [{...muted,aa:1,closed:1},muted]) assert.deepEqual(Object.values(mouthWeights(f,format)),[0,0,0,0,0]);
+  }
+});
+test('speaking beats reach the upper torso and arm with bounded head and elbow rotation in both formats', () => {
+  for(const format of ['vrm','pmx']) {
+    const apex = action => { const actor=new MicroActing(format); actor.beginTurn(3,7); actor.cue({...id,action,accentSec:1});return actor.sample(1); };
+    const a=apex('explain'), b=apex('emphasize');
+    assert.ok(a.upperBody.rightArmPitch>.09 && a.upperBody.chestPitch>.045);
+    assert.ok(b.upperBody.rightElbowFlex>a.upperBody.rightElbowFlex && b.upperBody.rightElbowFlex<=.27);
+    assert.ok(b.eyeHead.headPitch>=.03 && b.eyeHead.headPitch<.04);
+  }
 });

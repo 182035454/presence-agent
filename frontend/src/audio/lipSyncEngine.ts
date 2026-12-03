@@ -17,11 +17,18 @@ export interface PcmChunk {
 export const VRM_MOUTH = {aa:'aa',ih:'ih',ou:'ou',ee:'ee',oh:'oh'} as const;
 export const PMX_MOUTH = {aa:'あ',ih:'い',ou:'う',ee:'え',oh:'お'} as const;
 const keys = Object.keys(VRM_MOUTH) as Vowel[];
-const unit = (x:number) => Math.max(0,Math.min(1,x));
+const unit = (x:number) => Number.isFinite(x) ? Math.max(0,Math.min(1,x)) : 0;
 const validId = (x:number) => Number.isSafeInteger(x) && x>=0;
 const neutral = (epoch:number|null,turn:number|null): MouthFrame => ({
   aa:0,ih:0,ou:0,ee:0,oh:0,closed:0,energy:0,activeTurnId:turn,activeEpoch:epoch,
 });
+
+// Gain acts on the summed opening. Sharpen the vowel mix separately so a louder
+// syllable keeps its identity and the five overlapping targets share one lip envelope.
+const visualMouth = {
+  pmx: { gain: 1.65, contrast: 1.32, maximum: 0.92 },
+  vrm: { gain: 1.30, contrast: 1.20, maximum: 0.88 },
+};
 
 /** Writes all five owned channels including zeros. Neutral lips represent closed.
  * Ignore missing morphs; never set blink, lookAt, emotion or arbitrary face binds.
@@ -31,7 +38,16 @@ const neutral = (epoch:number|null,turn:number|null): MouthFrame => ({
  */
 export function mouthWeights(f:MouthFrame, rig:'vrm'|'pmx', remainingInfluence=1): Record<string,number> {
   const map=rig==='vrm'?VRM_MOUTH:PMX_MOUTH, out:Record<string,number>={};
-  for(const k of keys) out[map[k]]=f[k]*unit(remainingInfluence);
+  const { gain, contrast, maximum } = visualMouth[rig];
+  let open = 0, total = 0;
+  for (const k of keys) {
+    const value = unit(f[k]);
+    open += value;
+    out[map[k]] = value ** contrast;
+    total += out[map[k]];
+  }
+  const budget = Math.min(maximum, Math.max(0, 1 - unit(f.closed) / 0.8), open * gain) * unit(remainingInfluence);
+  for (const k of keys) out[map[k]] = total > 0 ? budget * out[map[k]] / total : 0;
   return out;
 }
 

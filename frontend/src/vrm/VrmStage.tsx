@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
-import { loadAvatar, relaxArms, framePortrait, type AvatarRig, type AvatarSource } from "./avatarRig";
+import { loadAvatar, relaxArms, applySpeakingArms, framePortrait, portraitFov, type AvatarRig, type AvatarSource } from "./avatarRig";
 import { IdleBehavior } from "./idleBehavior";
 import { VrmaPlayer } from "./vrmaPlayer";
 import { GazeTarget } from "../types";
@@ -13,13 +13,15 @@ interface VrmStageProps {
   readInteraction: () => { tick: number; active: boolean; mouth: number | MouthFrame };
   performanceTrack: TurnPerformance;
   source: AvatarSource;
+  subtitle: string;
+  waitingForSpeech: boolean;
 }
 
 export const VrmStage: React.FC<VrmStageProps> = ({
   gazeRef,
   readInteraction,
   performanceTrack,
-  source,
+  source, subtitle, waitingForSpeech,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [statusText, setStatusText] = useState<string>("正在加载 3D 角色...");
@@ -29,10 +31,10 @@ export const VrmStage: React.FC<VrmStageProps> = ({
     if (!container) return;
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0x111726);
+    const isVrm = source.format === "vrm";
 
     const camera = new THREE.PerspectiveCamera(
-      28,
+      portraitFov,
       container.clientWidth / container.clientHeight,
       0.1,
       20
@@ -41,7 +43,7 @@ export const VrmStage: React.FC<VrmStageProps> = ({
 
     let renderer: THREE.WebGLRenderer;
     try {
-      renderer = new THREE.WebGLRenderer({ antialias: true });
+      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     } catch (err) {
       setStatusText(`WebGL 初始化失败：${err instanceof Error ? err.message : String(err)}`);
       return;
@@ -50,19 +52,20 @@ export const VrmStage: React.FC<VrmStageProps> = ({
     renderer.setSize(container.clientWidth, container.clientHeight);
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.08;
+    renderer.setClearColor(0x000000, 0);
+    renderer.toneMappingExposure = isVrm ? 0.86 : 1.08;
     container.appendChild(renderer.domElement);
 
     // Three-point studio lighting for clean anime shading
-    const hemi = new THREE.HemisphereLight(0xf0f6ff, 0x2b3347, 1.05);
+    const hemi = new THREE.HemisphereLight(0xf0f6ff, 0x2b3347, isVrm ? 0.65 : 1.05);
     scene.add(hemi);
 
-    const keyLight = new THREE.DirectionalLight(0xfff6ec, 1.45);
+    const keyLight = new THREE.DirectionalLight(0xfff6ec, isVrm ? 0.94 : 1.45);
     keyLight.position.set(1.2, 2.0, 2.2);
     scene.add(keyLight);
 
-    const rimLight = new THREE.DirectionalLight(0x93c5fd, 0.75);
-    rimLight.position.set(-1.5, 1.8, -1.6);
+    const rimLight = new THREE.DirectionalLight(0xbad7f4, isVrm ? 1.18 : 0.87);
+    rimLight.position.set(-1.3, 0.95, -2.0);
     scene.add(rimLight);
 
     // World-space target that VRM eyes track
@@ -83,10 +86,6 @@ export const VrmStage: React.FC<VrmStageProps> = ({
     function rotateBone(bone: THREE.Object3D | undefined, pitch: number, yaw: number, roll: number) {
       angles.set(pitch * pitchRollSign, yaw, roll * pitchRollSign);
       bone?.quaternion.multiply(delta.setFromEuler(angles));
-    }
-    function addArm(joint: "rightShoulder" | "rightUpperArm" | "rightLowerArm", radians: number) {
-      const rest = rig?.rest?.[joint];
-      if (rest && radians) rest.bone.quaternion.multiply(delta.setFromAxisAngle(rest.axis, radians));
     }
     let disposed = false;
     setStatusText(`正在加载 ${source.name}…`);
@@ -187,16 +186,14 @@ export const VrmStage: React.FC<VrmStageProps> = ({
           chestBaseY = chest.position.y;
           chest.position.y += acting.ambient.breathMeters * portrait.height / 1.6;
         }
-        addArm("rightShoulder", -body.rightShoulderRoll);
-        addArm("rightUpperArm", body.rightArmPitch);
-        addArm("rightLowerArm", body.rightElbowFlex);
+        applySpeakingArms(rig, body);
         const headShare = neck ? 0.5 : 1;
         rotateBone(neck, pitch * 0.5, yaw * 0.5, 0);
         rotateBone(head, pitch * headShare, yaw * headShare, smooth.headZ * gazeWeight);
         const { head: anchor, height } = portrait;
         const eyeYaw = acting.eyeHead.gazeYaw, eyePitch = acting.eyeHead.gazePitch;
-        lookTargetObj.position.set(anchor.x + height * (smooth.eyeX * 0.75 + eyeYaw),
-          anchor.y + height * (smooth.eyeY * 0.32 + eyePitch), anchor.z + height);
+        lookTargetObj.position.set(anchor.x + height * (Math.sin(portrait.orbit) + smooth.eyeX * 0.75 + eyeYaw),
+          anchor.y + height * (smooth.eyeY * 0.32 + eyePitch), anchor.z + height * Math.cos(portrait.orbit));
         if (motion && head) {
           headForward.set(0, 0, height * pitchRollSign).applyQuaternion(head.getWorldQuaternion(delta));
           lookTargetObj.position.lerp(headForward.add(head.getWorldPosition(headPosition)), 1 - gazeWeight);
@@ -240,9 +237,10 @@ export const VrmStage: React.FC<VrmStageProps> = ({
   }, [source, gazeRef, readInteraction, performanceTrack]);
 
   return (
-    <div className="stage-wrap">
+    <div className="stage-wrap" data-format={source.format}>
       <div ref={containerRef} className="stage-canvas" />
       <div className="stage-badge">{statusText}</div>
+      <div role="status" aria-live="polite" aria-atomic="true" className="subtitle-bar" data-waiting={waitingForSpeech}>{subtitle}</div>
     </div>
   );
 };
