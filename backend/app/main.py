@@ -14,17 +14,19 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.middleware.cors import CORSMiddleware
 
 from .config import is_loopback_url, settings
+from .emotion import infer_emotion
+from .local_stt import handle_local_stt
 from .provider_probe import probe_providers
 from .memory import DomainMemoryStore
 from .providers import ModelAdapters, SAMPLE_RATE, turn_timing
-from .state import PresenceSession, sanitize_event_record
+from .state import OBSERVATION_TTL_SECONDS, PresenceSession, sanitize_event_record
 
 app = FastAPI(title="Presence Agent Backend")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(settings.cors_origins),
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization", "X-Presence-Admin-Token"],
+    allow_headers=["Content-Type", "Authorization", "X-Presence-Admin-Token", "X-Control-Token"],
 )
 
 private_memory = DomainMemoryStore(settings.data_dir / "private.db")
@@ -113,6 +115,14 @@ def _cancel_reply_tasks() -> None:
     _active_reply_tasks.clear()
 
 
+def _reply_busy() -> bool:
+    return session.awaiting_playback() or any(not task.done() for task in _active_reply_tasks)
+
+
+async def _single_sentence(text: str) -> AsyncIterator[str]:
+    yield text
+
+
 def _cancel_all_inflight_tasks() -> None:
     _cancel_reply_tasks()
     for task in list(_active_vision_tasks.values()):
@@ -135,6 +145,21 @@ async def provider_health(request: Request) -> dict[str, object]:
     if not _is_loopback_client(request):
         raise HTTPException(status_code=403, detail="Localhost access required")
     return await probe_providers(settings)
+
+
+@app.post("/api/stt/transcribe")
+async def transcribe(request: Request):
+    origin = request.headers.get("origin")
+    if not _is_loopback_client(request) or not _is_allowed_origin(origin) or (origin and not is_loopback_url(origin)):
+        raise HTTPException(status_code=403, detail="Local controller required")
+    conn_id = session.active_controller_conn_id
+    epoch = session.mode_epoch
+
+    def authorized(token: str, requested_epoch: int) -> bool:
+        return (session.mode == "private" and session.mode_epoch == epoch == requested_epoch
+                and conn_id in _connected_clients and session.controller_token_matches(conn_id, token))
+
+    return await handle_local_stt(request, settings, authorize=authorized, default_epoch=epoch)
 
 
 @app.get("/api/inspect")
@@ -338,7 +363,8 @@ async def _stream_turn_reply(
                         if not current():
                             break
                     text_count += 1
-                    await ws.send_json({"type": "segment.text", **scope, "segment_id": text_count, "text": sentence})
+                    await ws.send_json({"type": "segment.text", **scope, "segment_id": text_count, "text": sentence,
+                                        "emotion": infer_emotion(sentence)})
                     if not current():
                         break
                     ready.put_nowait(sentence)
@@ -373,7 +399,8 @@ async def _stream_turn_reply(
                             segment_id += 1
                             tag = {**scope, "segment_id": segment_id}
                             await ws.send_json(
-                                {"type": "segment.begin", **tag, "text": sentence, "sample_rate": sample_rate}
+                                {"type": "segment.begin", **tag, "text": sentence, "sample_rate": sample_rate,
+                                 "emotion": infer_emotion(sentence)}
                             )
                         if not current():
                             return
@@ -399,6 +426,8 @@ async def _stream_turn_reply(
         try:
             await play_audio()
         except Exception as exc:
+            if session.is_active_turn(turn_id, epoch):
+                session.playback_stopped()
             await report(exc, "tts")
 
     timing_token = turn_timing.set(mark)
@@ -425,7 +454,7 @@ async def _inspect_frame(
 ) -> None:
     try:
         result = await adapters.inspect_object(label, crop)
-        if not session.store_observation_candidate(obs_id, epoch, result.summary, result.suggested_reply):
+        if not session.is_controller(conn_id) or not session.store_observation_candidate(obs_id, epoch, result.summary, result.suggested_reply):
             return
         if session.can_accept_observation(obs_id, epoch, owner_conn_id=conn_id):
             await ws.send_json(
@@ -441,8 +470,11 @@ async def _inspect_frame(
         raise
     except Exception as exc:
         session.log_event("vision.failed", obs_id=obs_id, error=type(exc).__name__)
+        if session.is_controller(conn_id) and session.can_accept_observation(obs_id, epoch, owner_conn_id=conn_id):
+            await ws.send_json({"type": "obs.error", "obs_id": obs_id, "mode_epoch": epoch})
     finally:
-        _active_vision_tasks.pop(obs_id, None)
+        if _active_vision_tasks.get(obs_id) is asyncio.current_task():
+            _active_vision_tasks.pop(obs_id, None)
 
 
 def _track_reply_task(task: asyncio.Task[None]) -> None:
@@ -572,6 +604,33 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 snap = session.resume_private(epoch)
                 await _broadcast_mode_state(snap, fallback_ws=ws)
 
+            elif msg_type in ("memory.list", "memory.delete"):
+                if session.mode != "private" or epoch != session.mode_epoch or not _is_controller_conn(conn_id):
+                    await ws.send_json({"type": "control.denied", "action": msg_type, "mode_epoch": session.mode_epoch})
+                    continue
+                if msg_type == "memory.delete":
+                    key = msg.get("slot_key")
+                    if not isinstance(key, str) or not key.strip():
+                        await ws.send_json({"type": "control.denied", "action": msg_type, "mode_epoch": epoch})
+                        continue
+                    if key.startswith("pref:"):
+                        key = "private_chat:slot:" + key
+                    elif key.startswith("object:"):
+                        key = "visual_observation:slot:" + key
+                    if session.private_memory.delete_private_memory(key):
+                        session.cancel_private_compaction()
+                        if _reply_busy():
+                            previous = session.turn_id
+                            _cancel_reply_tasks()
+                            session.start_reply_turn()
+                            await ws.send_json({"type": "turn.interrupted", "turn_id": previous, "mode_epoch": epoch})
+                if session.mode != "private" or epoch != session.mode_epoch or not _is_controller_conn(conn_id):
+                    continue
+                await ws.send_json({"type": "memory.items", "mode": "private", "mode_epoch": epoch,
+                                    "items": session.private_memory.list_private_memories()})
+                if msg_type == "memory.delete":
+                    await ws.send_json(_mode_state_message(session.state_snapshot(), is_controller=_is_controller_conn(conn_id)))
+
             elif msg_type == "turn.interrupt":
                 if not _is_controller_conn(conn_id):
                     await ws.send_json({"type": "control.denied", "action": msg_type, "mode_epoch": session.mode_epoch})
@@ -622,7 +681,8 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 # Snapshot mode, epoch, and messages atomically BEFORE any await
                 turn_mode = session.mode
                 turn_epoch = session.mode_epoch
-                messages = session.build_chat_messages(text)
+                forget_reply = session.last_forget_reply
+                messages = [] if forget_reply else session.build_chat_messages(text)
                 session.schedule_summary(adapters.summarize_private)
 
                 def _can_send(tid: int = turn_id, ep: int = turn_epoch, dm: str = turn_mode) -> bool:
@@ -662,7 +722,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                         ws,
                         turn_id=turn_id,
                         epoch=turn_epoch,
-                        sentences=adapters.generate_reply(
+                        sentences=_single_sentence(forget_reply) if forget_reply else adapters.generate_reply(
                             messages,
                             mode=turn_mode,
                             should_send=_can_send,
@@ -679,12 +739,22 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             elif msg_type == "obs.begin":
                 if not _is_controller_conn(conn_id):
                     continue
-                session.begin_observation(
+                manual = msg.get("manual") is True
+                started = session.begin_observation(
                     obs_id=obs_id,
-                    label=str(msg.get("label", "物品")),
+                    label=str(msg.get("label", "物品")).strip()[:48] or "物品",
                     epoch=epoch,
                     owner_conn_id=conn_id,
+                    manual=manual,
+                    ttl_seconds=45 if manual else OBSERVATION_TTL_SECONDS,
                 )
+                if started and manual and _reply_busy():
+                    previous = session.turn_id
+                    _cancel_reply_tasks()
+                    obs = session.get_observation(obs_id)
+                    obs.origin_turn_id = session.start_reply_turn()
+                    speaking_obs = None
+                    await ws.send_json({"type": "turn.interrupted", "turn_id": previous, "mode_epoch": epoch})
 
             elif msg_type == "obs.end":
                 if not _is_controller_conn(conn_id) or epoch != session.mode_epoch:
@@ -696,27 +766,32 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     task.cancel()
                 if speaking_obs == obs_id and local_active_task:
                     local_active_task.cancel()
+                    session.playback_stopped()
                     speaking_obs = None
 
             elif msg_type == "obs.frame":
                 if not _is_controller_conn(conn_id):
                     continue
-                label = str(msg.get("label", "物品"))
                 crop_b64 = str(msg.get("crop_b64", ""))
+                obs = session.get_observation(obs_id)
                 if (
-                    not session.can_accept_observation(obs_id, epoch, owner_conn_id=conn_id)
-                    or obs_id in _active_vision_tasks
+                    not obs or not session.can_accept_observation(obs_id, epoch, owner_conn_id=conn_id)
+                    or obs.candidate_ready or obs_id in _active_vision_tasks
                 ):
                     continue
-                task = asyncio.create_task(_inspect_frame(ws, conn_id, obs_id, epoch, label, crop_b64))
+                task = asyncio.create_task(_inspect_frame(ws, conn_id, obs_id, epoch, obs.label, crop_b64))
                 local_vision_tasks[obs_id] = task
                 _active_vision_tasks[obs_id] = task
+                task.add_done_callback(lambda t, oid=obs_id: local_vision_tasks.pop(oid, None)
+                                       if local_vision_tasks.get(oid) is t else None)
 
             elif msg_type == "obs.accept":
                 if not _is_controller_conn(conn_id):
                     continue
                 # Ignore client-supplied summary/reply; commit only authoritative server-generated candidate
                 obs = session.get_observation(obs_id)
+                if obs and not obs.manual and _reply_busy():
+                    continue
                 if not obs or not session.commit_observation(
                     obs_id,
                     epoch=epoch,
@@ -747,6 +822,8 @@ async def websocket_endpoint(ws: WebSocket) -> None:
         pass
     finally:
         was_controller = session.is_controller(conn_id)
+        if was_controller:
+            session.playback_stopped()
         _connected_clients.pop(conn_id, None)
         # Release active conn binding while keeping persisted controller_token_hash in SQLite
         session.release_controller_connection(conn_id)

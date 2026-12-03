@@ -1,4 +1,5 @@
 import { ObjectDetector } from "@mediapipe/tasks-vision";
+import { handheldCategories } from "./heldObject";
 import loaderUrl from "@mediapipe/tasks-vision/vision_wasm_module_internal.js?url";
 import wasmUrl from "@mediapipe/tasks-vision/vision_wasm_module_internal.wasm?url";
 
@@ -32,7 +33,7 @@ self.onmessage = async ({ data }) => {
     if (!bitmap) {
       detector = await ObjectDetector.createFromOptions({ wasmLoaderPath: loaderUrl, wasmBinaryPath: wasmUrl }, {
         baseOptions: { modelAssetPath: "/vision/efficientdet_lite0.tflite" }, runningMode: "VIDEO",
-        categoryAllowlist: ["cup", "book"], scoreThreshold: 0.48, maxResults: 3,
+        categoryAllowlist: [...handheldCategories], scoreThreshold: 0.48, maxResults: 3,
       });
       self.postMessage({ ready: true });
     } else {

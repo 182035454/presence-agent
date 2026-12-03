@@ -27,7 +27,9 @@ export function speechRecognizer(): Recognizer | undefined {
 }
 
 export class HoldSpeech {
-  private active: { engine: Recognition; release(): void; clearTimer(): void } | null = null;
+  private active: { engine: Recognition; release(): void; discard(): void } | null = null;
+
+  get busy() { return this.active !== null; }
 
   start(
     Recognizer: Recognizer,
@@ -57,11 +59,13 @@ export class HoldSpeech {
       if (this.active?.engine !== engine || !released || !ended) return;
       clearTimer();
       this.active = null;
-      if ((!onStarted || started) && text.trim()) send(text.trim());
+      const final = text.trim();
+      text = "";
+      if ((!onStarted || started) && final) send(final);
     };
     this.active = {
       engine,
-      clearTimer,
+      discard() { clearTimer(); text = ""; },
       release() {
         if (released) return;
         released = true;
@@ -69,6 +73,7 @@ export class HoldSpeech {
           finish();
         } else {
           try { engine.stop(); } catch { ended = true; finish(); return; }
+          if (ended) return;
           // Guard against browser engines that never emit onend after stop()
           releaseTimer = setTimeout(() => {
             if (this.engine !== engine) return;
@@ -100,7 +105,7 @@ export class HoldSpeech {
     };
     engine.onerror = event => {
       if (this.active?.engine !== engine) return;
-      clearTimer();
+      this.active.discard();
       this.active = null;
       fail(event.error);
     };
@@ -113,7 +118,7 @@ export class HoldSpeech {
   cancel() {
     const active = this.active;
     this.active = null;
-    active?.clearTimer();
+    active?.discard();
     try { active?.engine.abort(); } catch { /* The browser may already have closed the recognizer. */ }
   }
 }

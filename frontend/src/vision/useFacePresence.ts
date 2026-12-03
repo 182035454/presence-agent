@@ -5,7 +5,7 @@ import simdWasm from "@mediapipe/tasks-vision/vision_wasm_internal.wasm?url";
 import scalarLoader from "@mediapipe/tasks-vision/vision_wasm_nosimd_internal.js?url";
 import scalarWasm from "@mediapipe/tasks-vision/vision_wasm_nosimd_internal.wasm?url";
 import { HeldObject, cropJpeg, gazePoint, nearFace, type Box, type ObjectHit } from "./heldObject";
-import { CAMERA_STALE_MS } from "./cameraFreshness";
+import { CAMERA_STALE_MS, MIN_CONSECUTIVE_SINGLE_FACE } from "./cameraFreshness";
 import { FaceTracker } from "./faceTracker";
 import type { Mode } from "../types";
 
@@ -16,6 +16,7 @@ interface Options {
   onBystanderEnter(x: number): void;
   onObjectBegin(label: string, jpeg: string): void;
   onObjectEnd(): void;
+  onManualFrame?(jpeg: string): void;
 }
 
 const initial = {
@@ -36,6 +37,7 @@ const initial = {
 export function useFacePresence(options: Options) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const objectVisible = useRef(false);
+  const shutterEpoch = useRef<number | null>(null);
   const current = useRef(options);
   current.current = options;
   const [enabled, setEnabled] = useState(false);
@@ -133,8 +135,21 @@ export function useFacePresence(options: Options) {
       }
       lastFrame = video.currentTime;
       let boxes: Box[];
+      let photo: HTMLCanvasElement | undefined;
+      const requested = shutterEpoch.current;
+      shutterEpoch.current = null;
       try {
-        boxes = detector.detectForVideo(video, now).detections.flatMap(hit => hit.boundingBox ?? []);
+        // Verify the exact pixels that may leave the tab. A click between
+        // two frames is not proof that the next frame still shows only the owner.
+        if (requested === current.current.epochRef.current && current.current.modeRef.current === "private") {
+          photo = document.createElement("canvas");
+          photo.width = video.videoWidth;
+          photo.height = video.videoHeight;
+          const ctx = photo.getContext("2d");
+          if (ctx) ctx.drawImage(video, 0, 0);
+          else photo = undefined;
+        }
+        boxes = detector.detectForVideo(photo ?? video, now).detections.flatMap(hit => hit.boundingBox ?? []);
       } catch {
         markStaleIfNeeded(wallNow);
         return;
@@ -148,6 +163,19 @@ export function useFacePresence(options: Options) {
       if (tracked.primaryLost || tracked.faceCount !== 1) protectPrivate(bystanderX ?? 0);
       consecutiveSingle = tracked.faceCount === 1 && !tracked.primaryLost ? Math.min(consecutiveSingle + 1, 60) : 0;
       face = tracked.faceCount === 1 ? tracked.primaryBox ?? undefined : undefined;
+      if (photo && face && tracked.primaryLocked && !tracked.primaryLost && consecutiveSingle >= MIN_CONSECUTIVE_SINGLE_FACE
+          && modeRef.current === "private" && requested === epochRef.current) {
+        const output = document.createElement("canvas");
+        const scale = Math.min(1, 384 / Math.max(photo.width, photo.height));
+        output.width = Math.max(1, Math.round(photo.width * scale));
+        output.height = Math.max(1, Math.round(photo.height * scale));
+        const ctx = output.getContext("2d");
+        if (ctx) {
+          ctx.drawImage(photo, 0, 0, output.width, output.height);
+          const jpeg = output.toDataURL("image/jpeg", 0.82).split(",")[1];
+          if (jpeg) current.current.onManualFrame?.(jpeg);
+        }
+      }
       if (result && face && modeRef.current === "private" && result.epoch === epochRef.current && now - result.time < 600) {
         checkObject(result.hits, face, now);
       }
@@ -203,6 +231,7 @@ export function useFacePresence(options: Options) {
     });
     return () => {
       stopped = true;
+      shutterEpoch.current = null;
       window.clearInterval(staleTimer);
       cancelAnimationFrame(raf);
       worker?.terminate();
@@ -213,6 +242,8 @@ export function useFacePresence(options: Options) {
     };
   }, [enabled]);
 
-  return { videoRef, state, objectVisible, enabled, startCamera: () => { setState(initial); setEnabled(true); },
+  return { videoRef, state, objectVisible, enabled,
+    captureForReview: () => { if (enabled && options.modeRef.current === "private") shutterEpoch.current = options.epochRef.current; },
+    startCamera: () => { setState(initial); setEnabled(true); },
     stopCamera: () => { setEnabled(false); setState(initial); } };
 }

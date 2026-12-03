@@ -10,7 +10,7 @@ import { MicroActing } from "./microActing";
 
 interface VrmStageProps {
   gazeRef: React.MutableRefObject<GazeTarget>;
-  readInteraction: () => { tick: number; active: boolean; mouth: number | MouthFrame };
+  readInteraction: () => { tick: number; active: boolean; mouth: number | MouthFrame; mode?: "private" | "public" };
   performanceTrack: TurnPerformance;
   source: AvatarSource;
   subtitle: string;
@@ -120,7 +120,7 @@ export const VrmStage: React.FC<VrmStageProps> = ({
     let gazeWeight = 1;
     let smoothLean = 0;
     let chestBaseY = 0;
-    let smoothHappy = 0;
+    let idleSmile = 0;
 
     let rafId = 0;
 
@@ -163,12 +163,13 @@ export const VrmStage: React.FC<VrmStageProps> = ({
         gazeWeight = damp(gazeWeight, motion?.isHabit ? 0.15 : 1, active ? 12 : 7);
         smoothLean = damp(smoothLean, g.leanIn, 5);
         smooth.blinkFloor = damp(smooth.blinkFloor, motion?.blinkFloor ?? pose.blinkFloor, 12);
-        const acting = performanceTrack.sample(actor, { gazeYaw: x * 0.06, gazePitch: y * 0.03 });
-        smoothHappy = damp(smoothHappy, (g.glanceMode === "bystander" ? 0 : 0.12) + (motion?.happyAdd ?? pose.happyAdd), 9);
+        const mode = interaction.mode ?? (g.glanceMode === "bystander" ? "public" : undefined);
+        const acting = performanceTrack.sample(actor, { gazeYaw: x * 0.06, gazePitch: y * 0.03, mode });
+        idleSmile = active || mode === "public" ? 0 : damp(idleSmile, motion?.happyAdd ?? pose.happyAdd, 9);
 
         const { spine, chest, neck, head, leftEye, rightEye } = rig.bones;
-        const pitch = (smooth.headX + acting.eyeHead.headPitch) * gazeWeight;
-        const yaw = (smooth.headY + acting.eyeHead.headYaw) * gazeWeight;
+        const pitch = smooth.headX * gazeWeight + acting.eyeHead.headPitch;
+        const yaw = smooth.headY * gazeWeight + acting.eyeHead.headYaw;
         let chestPitch = smoothLean * 0.1 * gazeWeight;
         if (!motion) {
           const sway = active ? 0 : Math.sin(t * 0.85) * 0.012;
@@ -181,7 +182,7 @@ export const VrmStage: React.FC<VrmStageProps> = ({
           chestPitch += breathe + smooth.chestX;
         }
         const body = acting.upperBody;
-        rotateBone(chest, chestPitch + body.chestPitch, yaw * 0.17 + body.chestYaw, 0);
+        rotateBone(chest, chestPitch + body.chestPitch, yaw * 0.17 + body.chestYaw, body.chestRoll);
         if (chest) {
           chestBaseY = chest.position.y;
           chest.position.y += acting.ambient.breathMeters * portrait.height / 1.6;
@@ -189,7 +190,7 @@ export const VrmStage: React.FC<VrmStageProps> = ({
         applySpeakingArms(rig, body);
         const headShare = neck ? 0.5 : 1;
         rotateBone(neck, pitch * 0.5, yaw * 0.5, 0);
-        rotateBone(head, pitch * headShare, yaw * headShare, smooth.headZ * gazeWeight);
+        rotateBone(head, pitch * headShare, yaw * headShare, smooth.headZ * gazeWeight + acting.eyeHead.headRoll);
         const { head: anchor, height } = portrait;
         const eyeYaw = acting.eyeHead.gazeYaw, eyePitch = acting.eyeHead.gazePitch;
         lookTargetObj.position.set(anchor.x + height * (Math.sin(portrait.orbit) + smooth.eyeX * 0.75 + eyeYaw),
@@ -201,7 +202,7 @@ export const VrmStage: React.FC<VrmStageProps> = ({
         for (const eye of [leftEye, rightEye]) {
           rotateBone(eye, -(smooth.eyeY * 0.16 + eyePitch) * gazeWeight, (smooth.eyeX * 0.26 + eyeYaw) * gazeWeight, 0);
         }
-        rig.express(interaction.mouth, smooth.blinkFloor + (1 - smooth.blinkFloor) * acting.ambient.blink, smoothHappy);
+        rig.express(interaction.mouth, smooth.blinkFloor + (1 - smooth.blinkFloor) * acting.ambient.blink, idleSmile, acting.face);
         rig.update(dt);
       }
 

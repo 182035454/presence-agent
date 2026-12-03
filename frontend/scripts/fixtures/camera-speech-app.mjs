@@ -80,7 +80,7 @@ function replaceGlobals(values) {
   };
 }
 
-export async function renderFlow(t, useFlow, { Recognizer } = {}) {
+export async function renderFlow(t, useFlow, { Recognizer, install } = {}) {
   const wallStart = 1_700_000_000_000;
   t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: wallStart });
   t.mock.method(performance, 'now', () => Date.now() - wallStart);
@@ -129,6 +129,7 @@ export async function renderFlow(t, useFlow, { Recognizer } = {}) {
     try { if (root) await act(async () => root.unmount()); }
     finally { restore(); }
   });
+  install?.();
   root = createRoot(host);
   await act(async () => root.render(createElement(Probe)));
   return {
@@ -155,8 +156,8 @@ export async function renderFlow(t, useFlow, { Recognizer } = {}) {
   };
 }
 
-export async function mountApp(t, App, { Recognizer, mode = 'private' } = {}) {
-  const page = await renderFlow(t, App, { Recognizer });
+export async function mountApp(t, App, { Recognizer, mode = 'private', install } = {}) {
+  const page = await renderFlow(t, App, { Recognizer, install });
   const props = (predicate, description) => {
     const node = elements(page.current()).find(predicate);
     assert.ok(node, 'App renders ' + description);

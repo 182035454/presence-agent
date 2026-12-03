@@ -8,7 +8,10 @@ import sqlite3
 import time
 from uuid import uuid4
 
-from .facts import extract_private_fact_ops, filter_recalled_claims
+from .facts import (
+    RecallRules, budget_values, extract_private_fact_ops, fact_value, filter_recalled_claims,
+    recall_fragments, same_value, topic_query_slots,
+)
 from .legacy_facts import FACT_VERSION, PRIVATE, Origin, migrate_private_rows
 
 
@@ -36,6 +39,16 @@ STOP_BIGRAMS = {
 _CJK_RUN = re.compile(r"[\u4e00-\u9fff]+")
 _ALNUM_RUN = re.compile(r"[a-z0-9_]+")
 MAX_QUERY_TERMS = 24
+VISUAL = "visual_observation"
+
+
+def _recall_surfaces(source: str, content: str) -> set[str]:
+    surfaces = recall_fragments(content)
+    if source == VISUAL and content.startswith("用户展示了"):
+        _, sep, description = content.partition("：")
+        if sep and description.strip():
+            surfaces.update(recall_fragments(description))
+    return surfaces
 
 
 def tokenize_text(text: str, *, expand_aliases: bool = False) -> list[str]:
@@ -108,6 +121,8 @@ class DomainMemoryStore:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
+        self._rules_revision: tuple[int, int] | None = None
+        self._rules: RecallRules | None = None
         self._init_schema()
 
     def _init_schema(self) -> None:
@@ -134,6 +149,8 @@ class DomainMemoryStore:
                     origin_seq INTEGER, origin_id INTEGER, origin_op INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS slot_events_source_slot ON slot_events(source_type,slot_key,seq);
+                CREATE INDEX IF NOT EXISTS private_revoke_event ON slot_events(event_id)
+                    WHERE source_type='private_chat' AND action='revoke';
                 CREATE TABLE IF NOT EXISTS summaries (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     summary_text TEXT NOT NULL,
@@ -245,6 +262,79 @@ class DomainMemoryStore:
         self._event(source, slot, "revoke", event_id, None, created_at, origin)
         return self._retire_slot(source, slot)
 
+    def _withdraw_in_tx(self, source: str, slot: str, row: sqlite3.Row | None, event_id: str,
+                        now: float, origin: Origin | None = None) -> None:
+        if slot:
+            self._supersede_slot_in_tx(source, slot, event_id, now, origin)
+        else:
+            # Empty slots are independent facts. The ledger fact_id identifies this one row.
+            if row is None:
+                raise ValueError("A slotless withdrawal requires an existing fact")
+            self._event(source, "", "revoke", event_id, row["id"], now, origin)
+            self._conn.execute("UPDATE memories SET status='superseded' WHERE id=?", (row["id"],))
+            self._conn.execute("DELETE FROM memories_fts_v2 WHERE fact_id=?", (row["id"],))
+
+    def _private_forget_target(self, op: tuple) -> tuple[str, sqlite3.Row | None] | None:
+        if op[0] == "forget_value":
+            row = self._conn.execute(
+                "SELECT * FROM memories WHERE source_type=? AND slot_key=? AND status='active'", (PRIVATE, op[1])
+            ).fetchone()
+            # An empty named slot may still have a claim in a summary or a late legacy import.
+            if row is None or same_value(op[1], op[2], row["content"]):
+                return op[1], row
+            return None
+        rows = self._conn.execute("SELECT * FROM memories WHERE source_type=? AND status='active'", (PRIVATE,))
+        matches = (r for r in rows if op[1] in (r["content"], fact_value(r["slot_key"], r["content"])))
+        first = next(matches, None)
+        if first is not None and next(matches, None) is None:
+            return first["slot_key"], first
+        return None
+
+    def has_private_revoke(self, event_id: str) -> bool:
+        return self._conn.execute("""
+            SELECT 1 FROM slot_events WHERE source_type='private_chat'
+            AND action='revoke' AND event_id=? LIMIT 1
+        """, (event_id,)).fetchone() is not None
+
+    def list_private_memories(self) -> list[dict[str, str]]:
+        """Wire keys are opaque and source-qualified, including independent slotless observations."""
+        rules = self._recall_rules()
+        rows = self._conn.execute("""
+            SELECT id,slot_key,content,source_type FROM memories
+            WHERE status='active' AND source_type IN (?,?) ORDER BY created_at DESC,id DESC
+        """, (PRIVATE, VISUAL))
+        items = []
+        for row in rows:
+            key = "slot:" + row["slot_key"] if row["slot_key"] else f"row:{row['id']}"
+            content = filter_recalled_claims(row["content"], rules) if row["source_type"] == PRIVATE else row["content"]
+            if content:
+                items.append({"slot_key": f"{row['source_type']}:{key}", "content": content})
+        return items
+
+    def delete_private_memory(self, slot_key: str, *, event_id: str | None = None) -> bool:
+        """Withdraw one listed private-chat or visual key atomically. Unknown keys are harmless."""
+        if not isinstance(slot_key, str):
+            return False
+        source, _, tail = slot_key.partition(":")
+        kind, _, target = tail.partition(":")
+        if source not in (PRIVATE, VISUAL) or not target:
+            return False
+        if kind == "slot":
+            where, value = "slot_key=?", target
+        elif kind == "row" and re.fullmatch(r"[1-9][0-9]{0,18}", target) and int(target) < 2**63:
+            where, value = "slot_key='' AND id=?", int(target)
+        else:
+            return False
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(f"""
+                SELECT * FROM memories WHERE source_type=? AND status='active' AND {where}
+            """, (source, value)).fetchone()
+            if row is None:
+                return False
+            self._withdraw_in_tx(source, row["slot_key"], row, event_id or uuid4().hex, time.time())
+            return True
+
     def add_fact(self, fact_key: str, content: str, source_type: str, event_id: str,
                  slot_key: str = "", legacy_match_terms: tuple[str, ...] = ()) -> bool:
         """Raw imports have a known arrival sequence but have not passed the private extractor."""
@@ -286,6 +376,10 @@ class DomainMemoryStore:
             for op in ops:
                 if op[0] == "supersede":
                     self._supersede_slot_in_tx(source_type, op[1], event_id, now)
+                elif op[0] in ("forget_entity", "forget_value") and source_type == PRIVATE:
+                    target = self._private_forget_target(op)
+                    if target is not None:
+                        self._withdraw_in_tx(PRIVATE, *target, event_id, now)
                 elif op[0] == "add":
                     self._add_fact_in_tx(op[1], op[2], source_type, event_id, op[3], now, FACT_VERSION)
                 else:
@@ -315,20 +409,48 @@ class DomainMemoryStore:
         return migrated
 
 
-    def private_recall_text(self, text: str) -> str:
-        if not text:
-            return text
+    def _recall_rules(self) -> RecallRules:
+        # total_changes sees writes on this connection, data_version sees other committed writers.
+        revision = (self._conn.total_changes, self._conn.execute("PRAGMA data_version").fetchone()[0])
+        if self._rules_revision == revision and self._rules is not None and not self._conn.in_transaction:
+            return self._rules
+        active = {}
+        supported = set()
+        for row in self._conn.execute("""
+            SELECT source_type,slot_key,content FROM memories WHERE source_type IN (?,?) AND status='active'
+        """, (PRIVATE, VISUAL)):
+            supported.update(_recall_surfaces(row["source_type"], row["content"]))
+            if row["source_type"] == PRIVATE and row["slot_key"]:
+                active[row["slot_key"]] = row["content"]
         inactive = {r[0] for r in self._conn.execute("""
             SELECT slot_key FROM memories WHERE source_type=? AND status!='active'
             UNION SELECT slot_key FROM slot_events WHERE source_type=? AND action='revoke'
-            EXCEPT SELECT slot_key FROM memories WHERE source_type=? AND status='active'
-        """, (PRIVATE, PRIVATE, PRIVATE))}
-        budget = self._conn.execute(
-            "SELECT content FROM memories WHERE source_type=? AND slot_key='pref:budget' AND status='active' LIMIT 1",
-            (PRIVATE,),
-        ).fetchone()
-        current_budget = budget[0] if budget else ("" if "pref:budget" in inactive else None)
-        return filter_recalled_claims(text, inactive, current_budget)
+        """, (PRIVATE, PRIVATE))} - active.keys() - {""}
+        withdrawn = set()
+        for r in self._conn.execute("""
+            SELECT m.source_type,m.content FROM memories m
+            WHERE m.status!='active' AND m.source_type IN (?,?) AND EXISTS (
+                SELECT 1 FROM slot_events e WHERE e.source_type=m.source_type AND e.slot_key=m.slot_key
+                  AND e.action='revoke' AND (m.slot_key!='' OR e.fact_id=m.id)
+            )
+        """, (PRIVATE, VISUAL)):
+            withdrawn.update(_recall_surfaces(r["source_type"], r["content"]))
+        retired_amounts = set()
+        for row in self._conn.execute("""
+            SELECT content FROM memories WHERE source_type=? AND status!='active'
+              AND (slot_key='pref:budget' OR slot_key LIKE 'pref:budget:%')
+        """, (PRIVATE,)):
+            retired_amounts.update(amount for amount, _ in budget_values(row[0]))
+        for slot, content in active.items():
+            if slot == "pref:budget" or slot.startswith("pref:budget:"):
+                retired_amounts.difference_update(amount for amount, _ in budget_values(content))
+        rules = RecallRules(active, inactive, withdrawn - supported, retired_amounts)
+        if not self._conn.in_transaction:
+            self._rules_revision, self._rules = revision, rules
+        return rules
+
+    def private_recall_text(self, text: str) -> str:
+        return filter_recalled_claims(text, self._recall_rules()) if text else text
 
     def search(
         self,
@@ -347,8 +469,15 @@ class DomainMemoryStore:
             return []
 
         fetch_limit = max(limit * 4, 20)
+        slots = sorted(topic_query_slots(query))
+        scope = ""
+        params: list = [fts_query]
+        if slots:
+            marks = ",".join("?" for _ in slots)
+            scope = f"AND (m.source_type='public_chat' OR (m.source_type=? AND m.slot_key IN ({marks})))"
+            params.extend((PRIVATE, *slots))
         rows = self._conn.execute(
-            """
+            f"""
             SELECT m.id, m.fact_key, m.content, m.source_type, m.event_id,
                    m.created_at, m.slot_key, m.status,
                    bm25(memories_fts_v2) AS bm25_rank
@@ -356,10 +485,11 @@ class DomainMemoryStore:
             JOIN memories AS m ON m.id = memories_fts_v2.fact_id
             WHERE memories_fts_v2 MATCH ?
               AND m.status = 'active'
+              {scope}
             ORDER BY bm25_rank ASC, m.created_at DESC
             LIMIT ?
             """,
-            (fts_query, fetch_limit),
+            (*params, fetch_limit),
         ).fetchall()
 
         if not rows:
@@ -368,8 +498,16 @@ class DomainMemoryStore:
         now = time.time()
         excluded = exclude_event_ids or set()
         scored: list[tuple[float, MemoryItem]] = []
+        rules = None
         for r in rows:
             if r["event_id"] in excluded:
+                continue
+            content = r["content"]
+            if r["source_type"] == PRIVATE:
+                if rules is None:
+                    rules = self._recall_rules()
+                content = filter_recalled_claims(content, rules)
+            if not content:
                 continue
             # SQLite FTS5 bm25() returns more negative values for stronger matches
             bm25_strength = max(0.0, -float(r["bm25_rank"]))
@@ -383,7 +521,7 @@ class DomainMemoryStore:
                     MemoryItem(
                         id=r["id"],
                         fact_key=r["fact_key"],
-                        content=r["content"],
+                        content=content,
                         source_type=r["source_type"],
                         event_id=r["event_id"],
                         created_at=r["created_at"],

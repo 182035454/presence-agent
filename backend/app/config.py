@@ -1,7 +1,8 @@
 from dataclasses import dataclass, field
 from pathlib import Path
 import os
-from urllib.parse import urlparse
+import re
+from urllib.parse import SplitResult, urlparse, urlsplit
 from dotenv import load_dotenv
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
@@ -67,6 +68,9 @@ class Settings:
     tts_voice: str = os.getenv("TTS_VOICE", "auto")
     tts_speed: float = float(os.getenv("TTS_SPEED", "1.0"))
 
+    stt_base_url: str = field(default_factory=lambda: os.getenv("STT_BASE_URL", "").strip())
+    stt_api_key: str = field(default_factory=lambda: os.getenv("STT_API_KEY", "").strip(), repr=False)
+
     max_input_tokens: int = int(os.getenv("MAX_INPUT_TOKENS", "2400"))
     admin_reset_token: str = os.getenv("PRESENCE_ADMIN_RESET_TOKEN", "").strip()
     cors_origins: tuple[str, ...] = field(default_factory=_parse_cors_origins)
@@ -81,6 +85,21 @@ class Settings:
         if self.provider_mode == "local" and self.vision_base_url == DEFAULT_CLOUD_BASE_URL:
             return DEFAULT_LOCAL_BASE_URL
         return self.vision_base_url
+
+    def local_stt_endpoint(self) -> SplitResult | None:
+        address = self.stt_base_url or (self.tts_base_url if self.tts_provider == "jingjing" else "")
+        try:
+            url = urlsplit(address)
+            if (url.scheme not in ("http", "https") or not re.fullmatch(
+                    r"(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?", url.netloc, re.IGNORECASE)
+                    or not address.isascii() or any(ord(c) <= 32 or ord(c) == 127 for c in address)
+                    or any(c in address for c in "\\?#") or url.port == 0):
+                return None
+            # An audio upload must never depend on resolving a hostname through DNS.
+            host = "[::1]" if url.hostname == "::1" else "127.0.0.1"
+            return url._replace(netloc=f"{host}:{url.port}" if url.port else host)
+        except ValueError:
+            return None
 
     def effective_dashscope_voice(self) -> str:
         voice = (self.tts_voice or "").strip()

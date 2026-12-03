@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import hmac
 import json
@@ -13,7 +13,8 @@ import time
 from typing import Literal
 from uuid import uuid4
 
-from .facts import extract_private_fact_ops, extract_public_fact_ops, is_question_text as is_question_text
+from .facts import (extract_private_fact_ops, extract_private_forget_ops, extract_public_fact_ops,
+                    is_question_text as is_question_text, topic_query_slots)
 from .memory import DomainMemoryStore
 
 Mode = Literal["private", "public"]
@@ -29,6 +30,7 @@ SUMMARY_SYSTEM_PROMPT = (
 
 DEFAULT_MAX_INPUT_UNITS = 2400
 OBSERVATION_TTL_SECONDS = 15.0
+UNCERTAIN_VISION = re.compile(r"不确定|看不(?:太)?清|没(?:有)?看清|无法(?:辨认|识别)|太模糊|未收到画面")
 
 SAFE_EVENT_FIELDS = frozenset(
     {
@@ -184,6 +186,7 @@ class ActiveObservation:
     candidate_reply: str = ""
     candidate_ready: bool = False
     accepted: bool = False
+    manual: bool = False
 
 
 @dataclass
@@ -229,7 +232,10 @@ class PresenceSession:
         self._active_turn_epoch: int = 0
         self._active_turn_id: int = 0
         self._last_user_event_id: str = ""
+        self.last_forget_reply: str | None = None
+        self._private_recall_revision = 0
         self._pending_segments: list[PendingSegment] = []
+        self._playback_stopped = False
         self._observations: dict[str, ActiveObservation] = {}
         self.private_summary_task: asyncio.Task[None] | None = None
         self.public_summary_task: asyncio.Task[None] | None = None
@@ -305,6 +311,10 @@ class PresenceSession:
 
     def is_controller(self, conn_id: str | None) -> bool:
         return bool(conn_id) and self.active_controller_conn_id == conn_id and bool(self.controller_token_hash)
+
+    def controller_token_matches(self, conn_id: str | None, token: str) -> bool:
+        return bool(token and self.is_controller(conn_id) and self.controller_token_hash
+                    and hmac.compare_digest(_hash_control_token(token), self.controller_token_hash))
 
     def claim_initial_controller(self, conn_id: str) -> str | None:
         """Pair the very first controller when no persistent pairing exists yet."""
@@ -410,9 +420,21 @@ class PresenceSession:
 
         event_id = f"ev-{uuid4().hex[:12]}"
         next_id = self.turn_id + 1
+        forget_reply = None
         if self.mode == "private":
-            ops, _ = extract_private_fact_ops(text, event_id)
+            forget = extract_private_forget_ops(text)
+            if forget is None:
+                ops, _ = extract_private_fact_ops(text, event_id)
+            else:
+                ops = forget
+                text = "用户请求管理已保存的记忆。"
             db_id = self.private_memory.apply_fact_ops(ops, event_id, user_turn=(next_id, text))
+            if forget is not None:
+                if self.private_memory.has_private_revoke(event_id):
+                    self.cancel_private_compaction()
+                    forget_reply = "好，我已经忘掉这条记忆了。"
+                else:
+                    forget_reply = "没找到能确定匹配的记忆，你可以在记忆管理里查看。"
             history = self.private_history
         else:
             ops = extract_public_fact_ops(text, event_id)
@@ -425,6 +447,7 @@ class PresenceSession:
         self.start_reply_turn()
         self._observations.clear()
         self._last_user_event_id = event_id
+        self.last_forget_reply = forget_reply
         history.append(TurnMessage(role="user", text=text, turn_id=next_id, status="user_input", db_id=db_id))
 
         self._persist_mode_meta()
@@ -436,10 +459,18 @@ class PresenceSession:
         self._active_turn_epoch = self.mode_epoch
         self._active_turn_id = self.turn_id
         self._pending_segments = []
+        self._playback_stopped = False
         return self.turn_id
 
     def is_active_turn(self, turn_id: int, epoch: int) -> bool:
         return epoch == self.mode_epoch == self._active_turn_epoch and turn_id == self._active_turn_id
+
+    def awaiting_playback(self) -> bool:
+        return not self._playback_stopped and any(segment.status == "pending" for segment in self._pending_segments)
+
+    def playback_stopped(self) -> None:
+        # Already-sent end markers may still receive a valid final ACK.
+        self._playback_stopped = True
 
     def register_segments(
         self, turn_id: int, epoch: int, texts: list[str], *, stream_complete: bool = True
@@ -746,7 +777,10 @@ class PresenceSession:
                 if older_remaining <= 8:
                     break
                 per_msg_cap = max(1, min(600, int(older_remaining * 0.6)))
-                clipped = truncate_to_tokens(msg.text, min(per_msg_cap, older_remaining - 4))
+                text = self.private_memory.private_recall_text(msg.text) if domain == "private" else msg.text
+                if not text:
+                    continue
+                clipped = truncate_to_tokens(text, min(per_msg_cap, older_remaining - 4))
                 if not clipped:
                     break
                 t = estimate_tokens(clipped) + 4
@@ -836,6 +870,9 @@ class PresenceSession:
         excluded = {self._last_user_event_id} if self._last_user_event_id else None
         priv_facts = self.private_memory.search(user_text, limit=5, exclude_event_ids=excluded)
         summary_text, _ = self.private_memory.latest_summary()
+        persona = [SHARED_PERSONA, "当前处于独处私聊模式。"]
+        if is_question_text(user_text) and topic_query_slots(user_text):
+            persona.append("按提问的主题回答，只引用该主题的已确认记忆。如果没有记下，就告诉对方。")
 
         resume_note = ""
         if self.suspended_private is not None:
@@ -848,23 +885,35 @@ class PresenceSession:
                 resume_note += f" 当时正在看的物品：{ctx.active_observation_summary}。"
             resume_note += " 请自然接回话题，不要把没说完的半句当成已经说过。"
 
+        history = self.private_history
+        if user_text and (not history or history[-1].role != "user" or history[-1].text != user_text):
+            # A lookup after a deletion/reopen must treat the last stored row as
+            # history, so it passes through the same recall filter as older rows.
+            current = "用户请求管理已保存的记忆。" if extract_private_forget_ops(user_text) is not None else user_text
+            history = [*history, TurnMessage(role="user", text=current, turn_id=self.turn_id, status="user_input")]
         return self._assemble_budgeted_messages(
             domain="private",
-            persona_parts=[SHARED_PERSONA, "当前处于独处私聊模式。"],
+            persona_parts=persona,
             facts=[f"- [{f.source_type}] {f.content}" for f in priv_facts],
             summary_text=self.private_memory.private_recall_text(summary_text),
             resume_note=self.private_memory.private_recall_text(resume_note),
-            history=self.private_history,
+            history=history,
         )
 
     def build_observation_reply_messages(self, label: str, summary: str) -> list[dict[str, str]]:
-        """Ground a visual observation with active private preferences (e.g. roommate likes/budget)."""
-        query = f"{label} {summary} 室友 预算 喜欢 礼物"
-        priv_facts = self.private_memory.search(query, limit=5)
+        """Recall the object and the conversation it was shown in."""
+        if self.mode != "private":
+            raise ValueError("Visual context requires private mode")
+        recent = [self.private_memory.private_recall_text(m.text) for m in self.private_history[-4:] if m.role == "user"]
+        priv_facts = self.private_memory.search(f"{label} {summary}", limit=5)
+        if recent:
+            remembered = {f.id for f in priv_facts}
+            contextual = self.private_memory.search(" ".join(reversed(recent)), limit=3)
+            priv_facts.extend(f for f in contextual if f.id not in remembered)
         summary_text, _ = self.private_memory.latest_summary()
         obs_prompt = (
             f"用户刚刚把一个物品（{label}）举到摄像头旁边。视觉模型只看到了客观外观：「{summary}」。"
-            "请结合你记住的用户历史偏好/预算，用自然简短的 1 到 2 句话直接点评这个物品；"
+            "先说你看到了什么。如果和刚才聊的事有关，可以自然接上一句。"
             "如果视觉描述说看不清或不确定，就坦诚说看不太清、请对方再凑近一点。"
         )
         history_with_obs = [
@@ -874,7 +923,7 @@ class PresenceSession:
         return self._assemble_budgeted_messages(
             domain="private",
             persona_parts=[SHARED_PERSONA, "当前处于独处私聊模式，正在近距离看用户举起的物品。"],
-            facts=[f"- [{f.source_type}] {f.content}" for f in priv_facts],
+            facts=[f"- [{f.source_type}] {f.content}" for f in priv_facts[:5]],
             summary_text=self.private_memory.private_recall_text(summary_text),
             resume_note="",
             history=history_with_obs,
@@ -888,8 +937,9 @@ class PresenceSession:
         *,
         owner_conn_id: str = "",
         ttl_seconds: float = OBSERVATION_TTL_SECONDS,
+        manual: bool = False,
     ) -> bool:
-        if epoch != self.mode_epoch or self.mode != "private" or not obs_id:
+        if epoch != self.mode_epoch or self.mode != "private" or not obs_id or obs_id in self._observations:
             return False
         now = time.time()
         self._observations[obs_id] = ActiveObservation(
@@ -900,8 +950,9 @@ class PresenceSession:
             origin_turn_id=self.turn_id,
             owner_conn_id=owner_conn_id,
             expires_at=now + ttl_seconds,
+            manual=manual,
         )
-        self.log_event("obs.begin", obs_id=obs_id, label=label)
+        self.log_event("obs.begin", obs_id=obs_id)
         return True
 
     def end_observation(self, obs_id: str) -> None:
@@ -936,7 +987,7 @@ class PresenceSession:
         obs = self._observations.get(obs_id)
         if obs is None:
             return False
-        if obs.expires_at and time.time() > obs.expires_at:
+        if obs.expires_at and time.time() > obs.expires_at and not (obs.manual and obs.accepted):
             self._observations.pop(obs_id, None)
             self.log_event("obs.expired_ttl", obs_id=obs_id)
             return False
@@ -975,16 +1026,27 @@ class PresenceSession:
 
         obs.summary = authoritative_summary
         obs.accepted = True
-        self.private_memory.add_fact(
-            fact_key=f"object:{obs.label}:{uuid4().hex[:8]}",
-            content=f"用户展示了{obs.label}：{authoritative_summary}",
-            source_type="visual_observation",
-            event_id=f"obs-{obs_id}",
-            slot_key=f"object:{obs.label}",
-            legacy_match_terms=(obs.label,),
-        )
-        self.log_event("obs.committed", obs_id=obs_id, label=obs.label)
+        if not UNCERTAIN_VISION.search(authoritative_summary):
+            # A category can contain several objects. Identical descriptions refresh
+            # one memory; a new appearance gets its own addressable slot.
+            appearance = re.sub(r"[\W_]+", "", authoritative_summary.casefold())
+            digest = hashlib.sha256(appearance.encode("utf-8")).hexdigest()[:16]
+            slot = f"object:{obs.label}:{digest}"
+            self.private_memory.add_fact(
+                fact_key=slot,
+                content=f"用户展示了{obs.label}：{authoritative_summary}",
+                source_type="visual_observation",
+                event_id=f"obs-{obs_id}",
+                slot_key=slot,
+            )
+        self.log_event("obs.committed", obs_id=obs_id)
         return True
+
+    def cancel_private_compaction(self) -> None:
+        self._private_recall_revision += 1
+        if self.private_summary_task is not None:
+            self.private_summary_task.cancel()
+            self.private_summary_task = None
 
     def schedule_summary(self, summarize: Callable[[str, str], Awaitable[str]]) -> None:
         domain: Mode = self.mode
@@ -998,6 +1060,14 @@ class PresenceSession:
             return
 
         epoch = self.mode_epoch
+        revision = self._private_recall_revision
+
+        def current() -> bool:
+            return epoch == self.mode_epoch and self.mode == domain and (domain != "private" or revision == self._private_recall_revision)
+
+        def recalled(text: str) -> str:
+            return store.private_recall_text(text) if domain == "private" else text
+
         watermark_id = store.get_summary_watermark_id(keep_recent=4)
         if watermark_id <= 0:
             return
@@ -1038,14 +1108,17 @@ class PresenceSession:
             return full_text[start:lo]
 
         async def compact_backlog() -> None:
-            while epoch == self.mode_epoch and self.mode == domain:
+            while current():
                 candidates = store.load_oldest_turns_for_summary(
                     keep_recent=4, max_batch=16, max_row_id=watermark_id
                 )
                 if not candidates:
                     break
+                if domain == "private":
+                    candidates = [replace(item, text=recalled(item.text) or "（已忘记）") for item in candidates]
 
                 old, count = store.latest_summary()
+                old = recalled(old)
                 old_clipped = _clip_previous_summary(old)
                 first = candidates[0]
                 first_prefix = f"{'用户' if first.role == 'user' else '角色'}："
@@ -1058,7 +1131,7 @@ class PresenceSession:
                     pos = 0
                     part_idx = 0
                     while pos < len(first.text):
-                        if epoch != self.mode_epoch or self.mode != domain:
+                        if not current():
                             return
                         part_idx += 1
                         prev_clipped = _clip_previous_summary(running_summary)
@@ -1086,7 +1159,7 @@ class PresenceSession:
                             return
                         running_summary = next_summary
 
-                    if epoch != self.mode_epoch or self.mode != domain:
+                    if not current():
                         return
                     if store.commit_summary_and_prune(running_summary, count + 1, first.id):
                         history[:] = [msg for msg in history if msg.db_id == 0 or msg.db_id > first.id]
@@ -1127,7 +1200,7 @@ class PresenceSession:
                     self.log_event("context.summary_empty_skipped", domain=domain)
                     return
 
-                if epoch != self.mode_epoch or self.mode != domain:
+                if not current():
                     return
 
                 # Atomically save summary and prune ONLY rows with id <= max_row_id in one SQLite transaction

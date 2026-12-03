@@ -1,5 +1,10 @@
 export interface Box { originX: number; originY: number; width: number; height: number }
-export interface ObjectHit { label: "cup" | "book"; box: Box; cropB64?: string }
+export const handheldCategories = [
+  "cup", "bottle", "wine glass", "bowl", "book", "cell phone", "remote", "mouse", "keyboard",
+  "laptop", "scissors", "teddy bear", "clock", "vase", "apple", "banana", "orange", "donut",
+  "cake", "potted plant", "handbag", "backpack", "umbrella", "toothbrush", "sports ball",
+] as const;
+export interface ObjectHit { label: typeof handheldCategories[number]; box: Box; cropB64?: string }
 
 export function nearFace(object: Box, face: Box) {
   const dx = Math.abs(object.originX + object.width / 2 - face.originX - face.width / 2);

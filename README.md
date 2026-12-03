@@ -30,8 +30,9 @@ npm run dev
 打开浏览器访问 `http://127.0.0.1:5173`，允许摄像头权限即可测试：
 - 左右移动头部：角色眼睛先动、头部随后跟上。「镜像翻转」同时改变预览和视线方向，不翻转传去看图的物品；
 - 拖入 `.vrm` 可替换默认角色（公开仓库与构建包默认加载开源 `avatar.vrm`，**Seed-san © VirtualCast, Inc.**，遵循 [VRM License 1.0](https://vrm.dev/licenses/1.0/)；完整素材署名见 [frontend/public/ASSETS_CREDITS.md](./frontend/public/ASSETS_CREDITS.md)）。若在本地放置有权使用的 MMD PMX 模型到 `frontend/public/mmd/`（已整目录被 `.gitignore` 与 Vite 白名单构建排除，不随任何 `--outDir` 发布包分发），页面检测到合法 `PMX ` 魔数后会自动识别并提供切换，使用 Three.js `Ammo.wasm` 驱动刚体物理；
-- 私聊且只有一张脸时，把杯子或书放在脸侧、不要挡住脸，稳定约 1 秒后角色会看过去。人脸约 15 Hz，独立 Worker 每约 360 ms 检查物品；只发一次最长边不超过 384 像素的物品 JPEG，不发整帧。失去物体约 0.6 秒、关摄像头或进入公开模式都会撤回观察；
-- 私聊会先检查设备上的中文识别能力。有可用语言包时，按住底栏按钮说话、松开发送最终转写。其他情况下可打字。公开模式可使用浏览器提供的语音服务；切换模式会丢弃当前听写。
+- 私聊主控开启摄像头后，把杯子、手机、书等日用品放在脸侧约 1 秒，她会在对话空闲时看过去。自动识物发送物品裁图。想展示钥匙、手办等其他物品，可以点「给她看一眼」。这会把当前完整画面缩至最长边 384 像素，检查画面中只有主脸后发送给配置的视觉模型。使用云端视觉时，这张图片会发往云端。
+- 私聊按住说话优先使用本机 Jingjing 的 Whisper。麦克风开始采集才打断播报，松手后把 16 kHz 单声道录音交给本机听写。浏览器有可用的离线中文识别时也可使用。切公开会取消录音和待返回的私聊转写。公开模式的语音输入使用浏览器提供的服务。
+- 「记忆管理」仅在主控私聊时可展开。可以逐条查看、删除，也可以说「忘掉我的租房预算」。生日礼物和租房各记各的预算，删除其中一项会保留另一项。
 - 在私聊里发消息触发流式语音播报，期间让第二个人入镜（或点击“模拟室友探头”），观察本地毫秒级淡出静音、闭嘴、藏私密字幕并切入隔离公开态；
 - 顶部「演示与调试」内提供示例对话、探头模拟、镜头设置、三路服务状态、停声耗时和公开模型请求体。原主控标签页关闭后，可在本机新页点「重新接管主控」；另一主控在线时仍保持旁观。
 
@@ -41,6 +42,8 @@ npm run dev
 Chat 使用 `/chat/completions` 的 SSE。每句生成后立即显示文字，语音单独合成播放。声音不可用时仍可读完答复，只有实际播完的句子会进入已播记录。避嫌时界面立即清除私密文字并停声。私聊摘要在后台处理，只有原私聊轮次仍有效才写入 `private.db`。
 
 本机 JingjingTTS 使用 `TTS_PROVIDER=jingjing`、`TTS_BASE_URL=http://127.0.0.1:9880/v1` 和 `TTS_VOICE=auto`（也可指定情绪名）。后端向回环地址请求原生 PCM 分块并保留采样率。其他兼容 OpenAI 的语音服务使用 `TTS_PROVIDER=openai` 和各自地址，仅发送标准字段。
+
+本机听写默认复用 Jingjing 的地址。如果听写服务单独部署，可设置 `STT_BASE_URL`，例如 `http://127.0.0.1:9880/v1`。服务须支持回环听写。打开「演示与调试」可查看本机听写状态。
 
 `TTS_PROVIDER=synthetic` 播放离线节奏音。使用 CosyVoice 时设置 `TTS_PROVIDER=dashscope` 和 `DASHSCOPE_API_KEY`，可用 `TTS_WS_URL` 指定业务空间端点，例如北京地域的 `wss://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api-ws/v1/inference`。缺少 Key 时会降级到节奏音。
 
@@ -53,7 +56,8 @@ cd backend
 .\.venv\Scripts\python.exe scripts/run_benchmarks.py
 cd ../frontend
 npm run build
-node --test scripts/verify-presence.mjs
+$tests = Get-ChildItem scripts -File | Where-Object Name -Match '^(test-|verify-presence).*\.mjs$'
+node --test $tests.FullName
 ```
 
-实测基准报告见 [BENCHMARKS.md](./BENCHMARKS.md)。后端含固定种子的 200 组乱序回放，每组分别使用两套私密暗号，比较实际送往 HTTP 边界的公开请求体。额外的流式语音测试使用本机协议对端，不调用付费服务。前端后台检查需要 Node 22.18+，不打开浏览器、不启用摄像头或麦克风。
+后端含固定种子的 200 组乱序回放，每组分别使用两套私密暗号，比较实际送往 HTTP 边界的公开请求体。流式语音测试使用本机协议对端。前端验收需要 Node 22.18+。Windows 上的页面测试使用独立的非交互窗口站，摄像头和麦克风输入由测试提供。[实测基准报告](./BENCHMARKS.md)

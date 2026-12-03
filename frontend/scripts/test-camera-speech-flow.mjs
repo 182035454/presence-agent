@@ -21,6 +21,36 @@ async function enrollOwner(app) {
   assert.equal(app.stage().gazeRef.current.x, 0.5, 'the mirrored camera is tracking the owner');
 }
 
+test('manual shutter uses a fresh checked frame even without an object detection', async t => {
+  const app = await mountApp(t, App);
+  await enrollOwner(app);
+  const canvases = [];
+  document.createElement = name => {
+    assert.equal(name, 'canvas');
+    const canvas = {
+      boxes: [], width: 0, height: 0,
+      getContext: () => ({ drawImage: source => { canvas.boxes = [...source.boxes]; } }),
+      toDataURL: () => 'data:image/jpeg;base64,UEhPVE8=',
+    };
+    canvases.push(canvas);
+    return canvas;
+  };
+  const shutter = () => app.props(node => node.type === 'button' && node.props.children === '给她看一眼', 'manual shutter');
+  assert.equal(shutter().disabled, false);
+  await act(() => shutter().onClick());
+  await app.frame([owner]);
+  const [begin] = app.messages('obs.begin');
+  assert.ok(begin?.manual && begin.mode_epoch === 1);
+  assert.equal(app.messages('obs.frame')[0]?.crop_b64, 'UEhPVE8=');
+  assert.ok(canvases.at(-1).width <= 384);
+  await act(() => app.receive({ type: 'obs.candidate', mode_epoch: 1, obs_id: begin.obs_id }));
+  assert.equal(app.messages('obs.accept').length, 1);
+  await act(() => shutter().onClick());
+  await app.frame([owner, visitor]);
+  assert.equal(app.messages('obs.begin').length, 1, 'a bystander arrived at shutter time');
+  assert.equal(app.messages('privacy.cut').length, 1);
+});
+
 test('the camera cuts once and looks at the larger visitor, in either detection order', async t => {
   const app = await mountApp(t, App);
   await enrollOwner(app);

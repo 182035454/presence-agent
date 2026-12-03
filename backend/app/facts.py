@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
 _CLAUSE_SPLIT_RE = re.compile(
     r"(?<=[，,。！!？?；;\n])|(?:而且|并且|但是|可是|所以|因此|同时)|(?=另外|顺便)"
@@ -12,11 +13,108 @@ _QUESTION_END_RE = re.compile(r"[?？]\s*$")
 _QUESTION_WORD_RE = re.compile(
     r"(多少|什么|哪[个里种些儿]|怎么|为何|为什么|几[个元块点次天]|是不是|有没有|能否|能不能|记得.*吗|吗[。！？!?]?$|呢[。！？!?]?$)"
 )
-_BUDGET_SPAN_RE = re.compile(
-    r"(?:(?:我的|目前|现在|礼物|挑礼物|猫猫杯)?(?:预算|价位)[^，,。！!？?；;\n]{0,12}?(?:\d+|[一二两三四五六七八九十百千万]+)\s*(?:元|块|块钱)?(?:以内|左右|上下|吧)?)"
-    r"|(?:(?:预算|价位)\s*(?:降到|涨到|改[成到为]?|控制在|定在)\s*(?:\d+|[一二两三四五六七八九十百千万]+)\s*(?:元|块|块钱)?(?:以内|左右|上下|吧)?)"
-    r"|(?:\d+\s*(?:元|块|块钱)\s*(?:以内|左右|上下)(?:的)?(?:预算|价位))"
+_KNOWN_TOPICS = r"生日礼物|生日礼品|生日|礼物|礼品|租房子?|租屋|房租|租金"
+# An unquoted topic is the noun phrase immediately qualifying a field. A preceding
+# assertion ("我喜欢红茶预算150元") and a time/adverb ("之前定过预算") stay separate.
+_NON_TOPIC = (
+    r"我|你|用户|室友|舍友|本人|自己|她|他|喜欢|偏好|喜好|过敏|忌口|预算|价位|记住|记得|忘|"
+    r"之前|以前|曾经|目前|最近|现在|刚才|原来|定过|改成|改为|还有|另外|顺便|请问|多少|什么|哪|"
+    r"表示|说过|已确认|进行中|是|，|。"
 )
+_TOPIC_START = r"(?:(?<![\w])|(?<=我的)|(?<=关于)|(?<=请问)|(?<=记住)|(?<=我对)|(?<=我在))"
+_FREE_TOPIC = rf"{_TOPIC_START}(?:(?!{_NON_TOPIC})[\w·-]){{1,32}}?"
+_TOPIC = rf"(?:{_KNOWN_TOPICS}|[「“《][\w ·-]{{1,64}}[」”》]|{_FREE_TOPIC})"
+_TOPIC_LINK = r"\s*(?:的时候|方面|这方面|这边|这块|的话|时|上)?(?:每个?月)?(?:的)?\s*"
+_AMOUNT = r"\d+(?:\.\d+)?|[零一二两三四五六七八九十百千万]+"
+_BUDGET = r"(?:预算|价位)"
+_BUDGET_PREFIX = rf"(?:(?P<topic>{_TOPIC}){_TOPIC_LINK})?(?:我的|目前|现在)?{_BUDGET}"
+_BUDGET_SPAN_RE = re.compile(
+    rf"{_BUDGET_PREFIX}(?:(?!预算|价位)[^，,。！!？?；;\n]){{0,12}}?(?P<amount>{_AMOUNT})"
+    r"\s*(?:块钱|元|块)?(?P<limit>以内|左右|上下)?"
+    rf"|(?P<before>{_AMOUNT})\s*(?:块钱|元|块)\s*(?P<before_limit>以内|左右|上下)的?{_BUDGET}"
+)
+_OWNER = r"室友|舍友|用户|本人|自己|我"
+_LIKE = r"偏好|偏爱|喜欢|喜好|爱喝|爱吃"
+_ASSIGN = r"(?:现在|目前)?(?:更新为|改[成到为]|换[成到为]|定为|变成|倾向于|是|为)?"
+_VALUE = r"[\w·、-]+"
+_TOPIC_PREF_HEAD = (
+    rf"(?:(?P<owner>{_OWNER})(?:对|在|买|选)?的?)?(?P<topic>{_TOPIC}){_TOPIC_LINK}"
+    rf"(?:(?P<after>{_OWNER})的?)?(?:更|比较|最)?(?:{_LIKE})"
+)
+_TOPIC_PREF_RE = re.compile(rf"{_TOPIC_PREF_HEAD}{_ASSIGN}\s*[：:]?\s*(?P<value>{_VALUE})")
+_TOPIC_HEADING_RE = re.compile(rf"(?:关于|说到|至于|在|买|选)?({_TOPIC}){_TOPIC_LINK}")
+_TOPIC_QUERY_RE = re.compile(
+    rf"(?P<topic>{_TOPIC}){_TOPIC_LINK}(?:(?:{_OWNER})的?)?(?:更)?(?P<kind>{_BUDGET}|{_LIKE})"
+)
+_IDENTITY_FIELD = (
+    rf"(?:的)?(?P<field>(?:名字|姓名)(?:是|叫做?|为)|名叫|叫做?|"
+    rf"(?:昵称|网名|小名)(?:是|叫做?|为)|住在|学号(?:是|为))\s*[：:]?\s*(?P<value>{_VALUE})"
+)
+_IMPLICIT_SELF = r"(?<![\w])(?=名字|姓名|昵称|网名|小名|住在|学号)"
+_IDENTITY_RE = re.compile(rf"(?:(?P<owner>{_OWNER})|{_IMPLICIT_SELF}){_IDENTITY_FIELD}")
+_RECALL_IDENTITY_RE = re.compile(rf"(?:(?P<owner>{_OWNER}|你|您)|{_IMPLICIT_SELF}){_IDENTITY_FIELD}")
+_NAME_FIELD = r"名字|姓名|叫什么|叫什么名字"
+_IDENTITY_TARGET_RE = re.compile(
+    rf"(?:(?P<owner>{_OWNER})的?)?(?P<field>{_NAME_FIELD}|昵称|网名|小名|住址|地址|学号)"
+)
+_FORGET_VERB = r"忘掉|忘记|忘了|删除|删掉|清除|抹掉|忘|(?:不要|别)(?:再)?(?:记住|记得|记着|记下|记录|保存|记)"
+_FORGET_REQUEST_RE = re.compile(
+    rf"^(?:请(?:你|帮我)?|麻烦(?:你)?|帮我|你(?:可以|能不能)?|能不能|可以)?\s*"
+    rf"(?:(?:把|将)(?P<object>.+?)(?:给)?(?:{_FORGET_VERB})(?:了|掉|吧|好吗|可以吗)?"
+    rf"|(?:{_FORGET_VERB})(?P<target>.+))$"
+)
+_PUNCT = " \t\r\n，,。！!？?；;：:「」『』“”\"'《》"
+_FORGET_TAIL_RE = re.compile(r"(?:这(?:件事(?:情)?|条(?:记忆|信息|记录)?)|的(?:记忆|事(?:情)?|信息|记录)|好吗|可以吗|了吧|吧)+$")
+
+
+def _topic_key(label: str) -> str:
+    label = label.strip("「」“”《》 ")
+    if label in ("租房子", "租屋", "房租", "租金"):
+        return "租房"
+    if label in ("生日", "礼物", "生日礼品", "礼品"):
+        return "生日礼物"
+    return label
+
+
+def _budget_slot(topic: str | None) -> str:
+    return f"pref:budget:{_topic_key(topic)}" if topic else "pref:budget"
+
+
+def _topic_pref_slot(topic: str, owner: str | None) -> str:
+    suffix = ":roommate" if owner in ("室友", "舍友") else ""
+    return f"pref:preference:{_topic_key(topic)}{suffix}"
+
+
+def _identity_slot(owner: str | None, field: str) -> str:
+    if field.startswith(("昵称", "小名", "网名")):
+        key = "nickname"
+    elif field.startswith(("住", "地址")):
+        key = "address"
+    elif field.startswith("学号"):
+        key = "student_id"
+    else:
+        key = "name"
+    return f"pref:identity:{'roommate:' if owner in ('室友', '舍友') else ''}{key}"
+
+
+def topic_query_slots(text: str) -> set[str]:
+    """A directly qualified query can select more than one topic in the same question."""
+    slots = set()
+    for m in _TOPIC_QUERY_RE.finditer(text):
+        if m["kind"] in ("预算", "价位"):
+            slots.add(_budget_slot(m["topic"]))
+        else:
+            slot = _topic_pref_slot(m["topic"], "室友" if re.search(r"室友|舍友", m[0]) else None)
+            slots.add(slot)
+    return slots
+
+
+def needs_topic_upgrade(slot: str, content: str) -> bool:
+    """Only revisit certified v2 projections whose own text identifies a newly supported slot."""
+    if slot not in ("", "pref:budget", "pref:gift", "pref:user_like", "pref:roommate_like"):
+        return False
+    return bool(_IDENTITY_RE.search(content) or _TOPIC_PREF_RE.search(content)
+                or any(m["topic"] for m in _BUDGET_SPAN_RE.finditer(content)))
 _ALLERGY_NEGATE_BEFORE_RE = re.compile(
     r"(?:已经不再|不再|已经不|其实不|并不|现在不|早就?不|没有|不)(?:对|吃|喝)?([\u4e00-\u9fffA-Za-z0-9、和与及]{1,20}?)(?:严重|轻微|有点)?(?:过敏|忌口)"
 )
@@ -99,6 +197,84 @@ def _clean_allergen_items(raw_segment: str) -> list[str]:
     return items
 
 
+def extract_private_forget_ops(text: str) -> list[tuple] | None:
+    """None means ordinary input. Even an unresolved explicit request must not be learned."""
+    clean = text.strip(_PUNCT)
+    # A command may follow a greeting or occupy one clause of a longer utterance.
+    # Do this before the ordinary clause splitter can split "忘掉我喜欢…" at "我".
+    if not re.search(r"忘|删|清除|抹掉|(?:别|不要)(?:再)?(?:记|保存)", clean):
+        return None
+    if re.match(r"^(?:假如|如果|假设|举例|比如|例如|假使|假装|要是)", clean):
+        return None
+    ops = []
+    requested = False
+    for clause in re.split(r"[，,。；;！!\n]+|(?:并且|而且)", clean):
+        clause = clause.strip()
+        if re.match(r"你(?:是不是|已经)?忘", clause) and re.search(r"吗|没|[?？]", text):
+            continue
+        match = _FORGET_REQUEST_RE.fullmatch(clause)
+        if match:
+            requested = True
+            ops.extend(_forget_target_ops(match))
+    return ops if requested else None
+
+
+def _forget_target_ops(match: re.Match) -> list[tuple]:
+    target = (match["object"] or match["target"]).strip(_PUNCT)
+    target = re.sub(r"^(?:关于|有关|之前说的|我(?:刚才|之前)说的|那条关于)", "", target)
+    target = _FORGET_TAIL_RE.sub("", target).strip(_PUNCT)
+    if not target or _CLAUSE_TRIM_RE.sub("", target) in ("所有", "全部", "一切"):
+        return []
+
+    # A quoted value is a condition. An outdated name or amount cannot erase its replacement.
+    identity = _IDENTITY_RE.fullmatch(target)
+    if identity:
+        return [("forget_value", _identity_slot(identity["owner"], identity["field"]), identity["value"])]
+    field = _IDENTITY_TARGET_RE.fullmatch(target.removesuffix("了"))
+    if field:
+        return [("supersede", _identity_slot(field["owner"], field["field"]), ())]
+    budget = _BUDGET_SPAN_RE.fullmatch(target.removeprefix("我的"))
+    if budget:
+        return [("forget_value", _budget_slot(budget["topic"]), budget[0])]
+    budget_field = re.fullmatch(rf"(?:我的?)?(?:(?P<topic>{_TOPIC}){_TOPIC_LINK})?{_BUDGET}", target)
+    if budget_field:
+        return [("supersede", _budget_slot(budget_field["topic"]), ())]
+    pref = _TOPIC_PREF_RE.fullmatch(target) or re.fullmatch(_TOPIC_PREF_HEAD, target)
+    if pref:
+        slot = _topic_pref_slot(pref["topic"], pref["after"] or pref["owner"])
+        value = pref.groupdict().get("value")
+        return [("forget_value", slot, value)] if value else [("supersede", slot, ())]
+    for pattern, family in ((_USER_LIKE_ITEM_RE, "user_like"), (_ROOMMATE_LIKE_ITEM_RE, "roommate_like")):
+        like = pattern.fullmatch(target)
+        if like:
+            return [("supersede", f"pref:{family}:{item}", ()) for item in _clean_pref_items(like[1])]
+    allergy = re.fullmatch(r"(?:我|用户|本人)?(?:对)?(.+?)(?:过敏|忌口)", target)
+    if allergy:
+        return [("supersede", f"pref:allergy:{item}", ()) for item in _clean_allergen_items(allergy[1])]
+    # Bare entities need the database to distinguish two owners, relations or topics.
+    if re.fullmatch(_VALUE, target):
+        return [("forget_entity", target, ())]
+    return []
+
+
+def _qualifies_next_field(left: str, right: str) -> bool:
+    if not re.match(rf"(?:我(?:的)?|室友|舍友)?(?:更)?(?:{_BUDGET}|{_LIKE})", right):
+        return False
+    heading = _TOPIC_HEADING_RE.fullmatch(left)
+    return bool(heading and (re.fullmatch(_KNOWN_TOPICS, heading[1]) or left != heading[1]))
+
+
+def _private_clauses(text: str) -> list[str]:
+    clauses: list[str] = []
+    for piece in _CLAUSE_SPLIT_RE.split(text):
+        clause = _CLAUSE_TRIM_RE.sub("", piece)
+        if clause:
+            if clauses and _qualifies_next_field(clauses[-1], clause):
+                clause = clauses.pop() + clause
+            clauses.append(clause)
+    return clauses
+
+
 def extract_private_fact_ops(
     text: str, event_id: str, *, preserve_unmatched: bool = False
 ) -> tuple[list[tuple], bool]:
@@ -107,8 +283,10 @@ def extract_private_fact_ops(
     if not clean:
         return [], False
 
-    clauses = [_CLAUSE_TRIM_RE.sub("", c) for c in _CLAUSE_SPLIT_RE.split(clean)]
-    clauses = [c for c in clauses if c]
+    forget = extract_private_forget_ops(clean)
+    if forget is not None:
+        return forget, True
+    clauses = _private_clauses(clean)
     if not clauses:
         return [], False
 
@@ -129,12 +307,23 @@ def extract_private_fact_ops(
                         "add",
                         f"pref:budget:{event_id}:{idx}:{n}",
                         match.group().strip(),
-                        "pref:budget",
+                        _budget_slot(match["topic"]),
                         ("预算", "价位"),
                     )
                 )
             clause = _BUDGET_SPAN_RE.sub(" ", clause).strip(" 的")
             has_structured = True
+
+        for match in _TOPIC_PREF_RE.finditer(clause):
+            slot = _topic_pref_slot(match["topic"], match["after"] or match["owner"])
+            ops.append(("add", f"{slot}:{event_id}:{idx}", match[0], slot, ()))
+            has_structured = True
+        clause = _TOPIC_PREF_RE.sub(" ", clause)
+        for match in _IDENTITY_RE.finditer(clause):
+            slot = _identity_slot(match["owner"], match["field"])
+            ops.append(("add", f"{slot}:{event_id}:{idx}", match[0], slot, ()))
+            has_structured = True
+        clause = _IDENTITY_RE.sub(" ", clause)
 
         # 1. Explicit allergy revocation ("我对花生不过敏了" / "不再对花生过敏")
         working_allergy = clause
@@ -215,7 +404,10 @@ def extract_private_fact_ops(
             has_structured = True
 
         # 5. Gift plan (independent of budget)
-        if _GIFT_RE.search(non_budget_clause):
+        if _GIFT_RE.search(non_budget_clause) and not any(
+            pattern.fullmatch(non_budget_clause)
+            for pattern in (_USER_LIKE_ITEM_RE, _USER_UNLIKE_ITEM_RE, _ROOMMATE_LIKE_ITEM_RE, _ROOMMATE_UNLIKE_ITEM_RE)
+        ):
             slot = "" if is_additive else "pref:gift"
             ops.append(
                 (
@@ -287,43 +479,160 @@ def extract_private_fact_ops(
     return ops, has_structured
 
 
-_AMOUNT_RE = re.compile(r"\d+(?:\.\d+)?|[一二两三四五六七八九十百千万]+")
-_LIMIT_RE = re.compile(r"以内|左右|上下")
-
-
 def budget_values(text: str) -> set[tuple[str, str]]:
-    values = set()
-    for match in _BUDGET_SPAN_RE.finditer(text):
-        span = match.group()
-        amount, limit = _AMOUNT_RE.search(span), _LIMIT_RE.search(span)
-        if amount:
-            values.add((amount.group(), limit.group() if limit else ""))
-    return values
+    return {(m["amount"] or m["before"], m["limit"] or m["before_limit"] or "")
+            for m in _BUDGET_SPAN_RE.finditer(text)}
 
 
-def filter_recalled_claims(text: str, inactive_slots: set[str], current_budget: str | None) -> str:
-    """Archived prose may predate a withdrawal. Omit conflicting clauses only from model input."""
-    if not text or not (inactive_slots or current_budget is not None):
-        return text
-    allowed = budget_values(current_budget or "")
+def fact_value(slot: str, content: str) -> str:
+    """The value of a qualified assertion, for conditional withdrawals and exact entity matching."""
+    if slot.startswith("pref:budget"):
+        return content
+    if slot.startswith("pref:identity:"):
+        m = _IDENTITY_RE.search(content)
+    elif slot.startswith("pref:preference:"):
+        m = _TOPIC_PREF_RE.search(content)
+    elif slot.startswith(("pref:user_like:", "pref:roommate_like:", "pref:allergy:")):
+        return slot.split(":", 2)[2]
+    else:
+        return content.strip()
+    return m["value"] if m else content.strip()
 
-    def obsolete(clause: str) -> bool:
-        if current_budget is not None and budget_values(clause) - allowed:
+
+def same_value(slot: str, claim: str, current: str) -> bool:
+    if slot == "pref:budget" or slot.startswith("pref:budget:"):
+        allowed = budget_values(current)
+        return any(a == b and (not limit or limit == other)
+                   for a, limit in budget_values(claim) for b, other in allowed)
+    return claim == fact_value(slot, current)
+
+
+@dataclass
+class RecallRules:
+    active: dict[str, str]
+    inactive: set[str]
+    withdrawn_text: set[str]
+    unsupported_amounts: set[str]
+
+    def obsolete(self, slot: str, value: str) -> bool:
+        if slot == "pref:budget" and any(a in self.unsupported_amounts for a, _ in budget_values(value)):
             return True
-        roommate = bool(re.search(r"室友|舍友", clause))
-        personal = bool(re.search(r"用户|本人|我", clause))
-        for slot in inactive_slots:
-            parts = slot.split(":", 2)
-            if len(parts) != 3 or parts[2] not in clause:
-                continue
-            if parts[1] == "allergy" and re.search(r"过敏|忌口|不能吃|不吃", clause):
-                return True
-            if re.search(r"喜欢|偏爱|爱喝|爱吃", clause):
-                if parts[1] == "user_like" and (personal or not roommate):
-                    return True
-                if parts[1] == "roommate_like" and (roommate or not personal):
-                    return True
-        return False
+        if slot in self.inactive:
+            return True
+        current = self.active.get(slot)
+        return current is not None and not same_value(slot, value, current)
 
-    clauses = re.findall(r"[^，,。；;！？!?\n]+[，,。；;！？!?\n]*|[\n]+", text)
-    return "".join(clause for clause in clauses if not obsolete(clause)).strip()
+
+_RECALL_LIKE = re.compile(
+    rf"(?:(?P<owner>{_OWNER}|您|你|她|他|对方)(?:也|还|都|最|特别|非常|比较|更)?)?"
+    rf"(?:{_LIKE})(?:喝|吃|看|玩)?(?P<items>(?:(?!(?:{_OWNER})(?:也|还)?(?:{_LIKE}))[\w·、-])+)"
+)
+_RECALL_CLAUSES = re.compile(r"([^，,。；;！？!?\n]+)([，,。；;！？!?\n]*)")
+_RECALL_JOIN = re.compile(r"(而且|并且|但是|可是|所以|因此|同时)")
+
+
+def recall_fragments(content: str) -> set[str]:
+    """Exact clauses may be quoted separately by a summarizer."""
+    fragments = {content.strip(_PUNCT)}
+    fragments.update(m[1].strip(_PUNCT) for m in _RECALL_CLAUSES.finditer(content))
+    fragments.discard("")
+    return fragments
+
+
+def _recall_units(text: str):
+    clauses = _RECALL_CLAUSES.finditer(text)
+    clause = next(clauses, None)
+    while clause is not None:
+        following = next(clauses, None)
+        if following is not None and _qualifies_next_field(clause[1], following[1]):
+            yield clause[1] + following[1], clause[0] + following[1], following[2]
+            clause = next(clauses, None)
+        else:
+            yield clause[1], clause[1], clause[2]
+            clause = following
+
+
+def _recall_clause(clause: str, rules: RecallRules) -> str:
+    bare = clause.strip(_PUNCT)
+    if bare in rules.withdrawn_text or extract_private_forget_ops(bare) is not None:
+        return ""
+    # Quoted observations/resume notes and summary headings wrap the stored assertion.
+    wrappers = [p.strip(_PUNCT) for p in re.split(r"[：:「」“”【】]", bare) if p != bare]
+    if any(part in rules.withdrawn_text or extract_private_forget_ops(part) is not None for part in wrappers):
+        return ""
+
+    def filter_items(m: re.Match, group: str | int, family: str, items: list[str]) -> str:
+        kept = [item for item in items if f"pref:{family}:{item}" not in rules.inactive]
+        if len(kept) == len(items):
+            return m[0]
+        if not kept:
+            return ""
+        start, end = m.span(group)
+        return m[0][:start - m.start()] + "和".join(kept) + m[0][end - m.start():]
+
+    def likes(m: re.Match) -> str:
+        family = "roommate_like" if m["owner"] in ("室友", "舍友", "她", "他", "对方") else "user_like"
+        return filter_items(m, "items", family, _clean_pref_items(m["items"]))
+
+    def allergies(m: re.Match) -> str:
+        group = 1 if m[1] else 2
+        raw = m[group]
+        items = _clean_allergen_items(raw)
+        result = filter_items(m, group, "allergy", items)
+        if result and result != m[0]:
+            prefix = _ALLERGY_STOP_PREFIX.match(raw)
+            if prefix:
+                result = m[0][:m.start(group) - m.start()] + prefix[0] + result[m.start(group) - m.start():]
+        return result
+
+    # Each scalar span has its own topic. Its words cannot also describe a generic preference.
+    out = []
+    pos = 0
+    spans = []
+    for m in _BUDGET_SPAN_RE.finditer(clause):
+        spans.append((m, _budget_slot(m["topic"]), m[0]))
+    for m in _TOPIC_PREF_RE.finditer(clause):
+        spans.append((m, _topic_pref_slot(m["topic"], m["after"] or m["owner"]), m["value"]))
+    for m in _RECALL_IDENTITY_RE.finditer(clause):
+        spans.append((m, _identity_slot(m["owner"], m["field"]), m["value"]))
+    for m, slot, value in sorted(spans, key=lambda entry: entry[0].start()):
+        if m.start() < pos:
+            continue
+        out.append(_RECALL_LIKE.sub(likes, _ALLERGY_ITEM_RE.sub(allergies, clause[pos:m.start()])))
+        if not rules.obsolete(slot, value):
+            out.append(m[0])
+        pos = m.end()
+    out.append(_RECALL_LIKE.sub(likes, _ALLERGY_ITEM_RE.sub(allergies, clause[pos:])))
+    result = "".join(out)
+    if result != clause and not re.sub(r"【[^】]*】|用户|我的|[\W_]+", "", result):
+        return ""
+    return result
+
+
+def filter_recalled_claims(text: str, rules: RecallRules) -> str:
+    """Filter model-bound prose without changing persisted history, or matching item substrings."""
+    if not text:
+        return text
+    if text.strip(_PUNCT) in rules.withdrawn_text:
+        return ""
+    if not (rules.inactive or rules.active or rules.withdrawn_text) and extract_private_forget_ops(text) is None:
+        return text
+    kept = []
+    changed = False
+    for claim, original, punctuation in _recall_units(text):
+        parts = _RECALL_JOIN.split(claim)
+        survivors = []
+        for idx in range(0, len(parts), 2):
+            part = _recall_clause(parts[idx], rules)
+            if part:
+                if survivors:
+                    survivors.append(parts[idx - 1])
+                survivors.append(part)
+        body = "".join(survivors)
+        if body == claim:
+            body = original
+        else:
+            changed = True
+        if body:
+            kept.append(body + punctuation)
+    return "".join(kept).strip() if changed else text

@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { summarizeCutLatencies } from "./audio/cutMetrics";
 import { FirstSpeechWait, type SpeechWaitPhase } from "./audio/firstSpeechWait";
 import { PcmPlayer } from "./audio/PcmPlayer";
-import { TurnPerformance } from "./audio/turnPerformance";
+import { TurnPerformance, normalizePhraseEmotion, type PhraseEmotion } from "./audio/turnPerformance";
 import { useHoldSpeech } from "./audio/useHoldSpeech";
 import { ChatBubble, GazeTarget, Mode, ModeStateSnapshot } from "./types";
 import {
@@ -33,8 +33,11 @@ const localMmd: AvatarSource = { format: "pmx", url: "/mmd/model.pmx", name: "�
 type ProviderHealth = {
   live_ready: boolean;
   is_replay: boolean;
+  capabilities?: { local_stt?: boolean };
   providers: Record<"chat" | "vision" | "tts", { status: string; backend_ready?: boolean; warming?: boolean }>;
 };
+
+type MemoryItem = { slot_key: string; content: string };
 
 function providerLabel(row: ProviderHealth["providers"]["tts"]) {
   if (row.warming) return "语音引擎预热中";
@@ -52,11 +55,12 @@ export default function App() {
   const modeRef = useRef<Mode>("private");
   const epochRef = useRef<number>(1);
   const isControllerRef = useRef<boolean>(false);
+  const controlToken = useRef("");
   const lastKnownTurnIdRef = useRef<number>(0);
   const minAcceptedTurnIdRef = useRef<number>(0);
   const interactionTick = useRef(0);
   const holdingSpeech = useRef(false);
-  const pendingSegmentsRef = useRef<Map<string, { text: string; mode: Mode }>>(new Map());
+  const pendingSegmentsRef = useRef<Map<string, { text: string; mode: Mode; emotion: PhraseEmotion }>>(new Map());
 
   const gazeRef = useRef<GazeTarget>({
     x: 0,
@@ -97,6 +101,9 @@ export default function App() {
   const [speaking, setSpeaking] = useState(false);
   const [input, setInput] = useState<string>("");
   const [inspectOpen, setInspectOpen] = useState<boolean>(false);
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const memoryEpoch = useRef<number | null>(null);
+  const [memoryItems, setMemoryItems] = useState<MemoryItem[] | null>(null);
   const refreshHealth = useCallback(async () => {
     healthRequest.current?.abort();
     const request = new AbortController();
@@ -128,7 +135,9 @@ export default function App() {
   const [calDraft, setCalDraft] = useState<{ leftX?: number; centerX?: number; centerY?: number }>({});
   const [calError, setCalError] = useState<string>("");
   const [cutSamples, setCutSamples] = useState<number[]>([]);
-  const observation = useRef<{ id: string; epoch: number; fromCamera: boolean; turnId?: number } | null>(null);
+  const observation = useRef<{ id: string; epoch: number; manual: boolean; turnId?: number } | null>(null);
+  const photoTimer = useRef<number | undefined>(undefined);
+  const [looking, setLooking] = useState(false);
 
   // Auto-detect optional local MMD model by verifying real "PMX " binary magic (rejects SPA 200 text/html)
   useEffect(() => {
@@ -148,6 +157,21 @@ export default function App() {
     wsRef.current.send(JSON.stringify(message));
     return true;
   }, []);
+
+  const closeMemory = useCallback(() => {
+    memoryEpoch.current = null;
+    setMemoryItems(null);
+    setMemoryOpen(false);
+  }, []);
+  const toggleMemory = () => {
+    if (memoryEpoch.current !== null) { closeMemory(); return; }
+    if (modeRef.current !== "private" || !isControllerRef.current) return;
+    if (send({ type: "memory.list", mode_epoch: epochRef.current })) {
+      memoryEpoch.current = epochRef.current;
+      setMemoryOpen(true);
+      setInspectOpen(false);
+    }
+  };
 
   const clearPlaybackUi = useCallback((replacingRequest = false) => {
     if (replacingRequest) firstSpeech.finish();
@@ -191,10 +215,12 @@ export default function App() {
 
   const purgePrivateUi = useCallback(() => {
     clearPlaybackUi();
+    closeMemory();
+    setLooking(false);
     setMessages((prev) => prev.filter((m) => m.mode === "public"));
     setInput("");
     setTurnError("");
-  }, [clearPlaybackUi]);
+  }, [clearPlaybackUi, closeMemory]);
 
   const sendText = useCallback((value: string, epoch: number) => {
     const text = value.trim();
@@ -218,6 +244,9 @@ export default function App() {
     clearPlaybackUi(true);
     playerRef.current?.unlock();
     if (!send({ type: "user.message", text, mode_epoch: epoch })) return false;
+    window.clearTimeout(photoTimer.current);
+    observation.current = null;
+    setLooking(false);
     firstSpeech.start(epoch, invalidatedFloor);
     performanceTrack.waitForSpeech();
     const mode = modeRef.current;
@@ -225,26 +254,31 @@ export default function App() {
     return true;
   }, [send, clearPlaybackUi, interrupt, performanceTrack, firstSpeech]);
 
-  const speech = useHoldSpeech(sendText);
+  const speech = useHoldSpeech(sendText, {
+    localSttReady: health?.capabilities?.local_stt === true,
+    getControlToken: () => isControllerRef.current && modeRef.current === "private" ? controlToken.current : "",
+  });
   const startSpeech = () => {
     const epoch = epochRef.current, mode = modeRef.current;
     if (!connected || (mode === "private" && !isControllerRef.current)) return;
     speech.start(epoch, mode === "private", () => {
-      if (epoch !== epochRef.current || mode !== modeRef.current) return;
+      if (epoch !== epochRef.current || mode !== modeRef.current || (mode === "private" && !isControllerRef.current)) return;
       interrupt();
       performanceTrack.listen();
     });
   };
   useLayoutEffect(() => {
-    holdingSpeech.current = speech.holding;
+    holdingSpeech.current = speech.holding || speech.transcribing;
     if (speech.holding) interactionTick.current++;
-  }, [speech.holding]);
+  }, [speech.holding, speech.transcribing]);
   const cancelSpeech = speech.cancel;
 
   const endObject = useCallback(() => {
     const obs = observation.current;
     if (!obs) return;
+    window.clearTimeout(photoTimer.current);
     observation.current = null;
+    setLooking(false);
     if (obs.turnId !== undefined && obs.epoch === epochRef.current && obs.turnId === lastKnownTurnIdRef.current
         && obs.turnId > minAcceptedTurnIdRef.current) {
       performanceTrack.stopTurn({ mode_epoch: obs.epoch, turn_id: obs.turnId });
@@ -255,17 +289,34 @@ export default function App() {
     gazeRef.current = { x: 0, y: 0, leanIn: 0, glanceMode: "user" };
   }, [send, performanceTrack, clearPlaybackUi]);
 
-  const beginObject = useCallback((label: string, jpeg: string) => {
+  const beginObject = useCallback((label: string, jpeg: string, manual = false) => {
     if (modeRef.current !== "private" || !isControllerRef.current) return;
+    if (!manual && (observation.current?.manual || holdingSpeech.current || performanceTrack.waiting
+        || pendingSegmentsRef.current.size || playerRef.current?.isPlaying)) return;
     endObject();
     const id = crypto.randomUUID();
     const epoch = epochRef.current;
     const tag = { obs_id: id, mode_epoch: epoch, label };
-    if (!send({ type: "obs.begin", ...tag })) return;
-    observation.current = { id, epoch, fromCamera: !!jpeg };
+    if (!send({ type: "obs.begin", ...tag, manual })) return;
+    if (manual) {
+      cancelSpeech();
+      const previous = Math.max(lastKnownTurnIdRef.current, playerRef.current?.currentTurnId ?? 0);
+      minAcceptedTurnIdRef.current = Math.max(minAcceptedTurnIdRef.current, previous);
+      playerRef.current?.stopActive(previous);
+      clearPlaybackUi();
+      performanceTrack.cancel();
+      setTurnError("");
+      setLooking(true);
+      photoTimer.current = window.setTimeout(() => {
+        if (observation.current?.id !== id || epoch !== epochRef.current) return;
+        endObject();
+        setTurnError("这次看图等得太久了，可以再给我看一眼。");
+      }, 45_000);
+    }
+    observation.current = { id, epoch, manual };
     send({ type: "obs.frame", ...tag, crop_b64: jpeg });
     return id;
-  }, [send, endObject]);
+  }, [send, endObject, clearPlaybackUi, performanceTrack, cancelSpeech]);
 
   const triggerPrivacyCut = useCallback((bystanderX: number) => {
     if (modeRef.current !== "private") return;
@@ -304,13 +355,14 @@ export default function App() {
     gazeRef.current = { x: calibrated.x, y: 0.05, leanIn: 0, glanceMode: "bystander" };
   }, [cancelSpeech, endObject, purgePrivateUi, send, performanceTrack]);
 
-  const { videoRef, state: faceState, objectVisible, enabled: cameraEnabled, startCamera, stopCamera } = useFacePresence({
+  const { videoRef, state: faceState, objectVisible, enabled: cameraEnabled, startCamera, stopCamera, captureForReview } = useFacePresence({
     modeRef,
     epochRef,
     mirrored,
     onBystanderEnter: triggerPrivacyCut,
     onObjectBegin: beginObject,
-    onObjectEnd: endObject,
+    onObjectEnd: () => { if (!observation.current?.manual) endObject(); },
+    onManualFrame: jpeg => beginObject("物品", jpeg, true),
   });
 
   // Update gaze target smoothly from live webcam face coordinates (with optional 3-point calibration)
@@ -351,6 +403,12 @@ export default function App() {
     };
     const finishSubtitle = (turn: number) => {
       if (turn !== doneTurn || pendingSegmentsRef.current.size > 0) return;
+      const obs = observation.current;
+      if (obs?.manual && obs.turnId === turn) {
+        observation.current = null;
+        send({ type: "obs.end", obs_id: obs.id, mode_epoch: obs.epoch });
+        setLooking(false);
+      }
       firstSpeech.finish();
       setSpeaking(false);
       window.clearTimeout(subtitleTimer.current);
@@ -381,7 +439,7 @@ export default function App() {
         const seg = pendingSegmentsRef.current.get(key);
         if (!seg || epoch !== epochRef.current || seg.mode !== modeRef.current) return;
         firstSpeech.clear();
-        performanceTrack.phrase({ mode_epoch: epoch, turn_id: turnId }, seg.mode, seg.text, startTime);
+        performanceTrack.phrase({ mode_epoch: epoch, turn_id: turnId }, seg.mode, seg.text, startTime, seg.emotion);
         setSpeaking(true);
         displaySubtitle(seg.text);
       },
@@ -395,8 +453,9 @@ export default function App() {
     wsRef.current = ws;
 
     ws.onopen = () => {
-      const savedToken = readTabControlToken();
+      const savedToken = controlToken.current || readTabControlToken();
       if (savedToken) {
+        controlToken.current = savedToken;
         ws.send(JSON.stringify({ type: "control.auth", control_token: savedToken }));
       }
     };
@@ -418,7 +477,10 @@ export default function App() {
       if (wsRef.current !== ws) return;
       const msg = JSON.parse(ev.data);
       if (msg.type === "control.granted") {
-        if (typeof msg.control_token === "string") saveTabControlToken(msg.control_token);
+        if (typeof msg.control_token === "string") {
+          controlToken.current = msg.control_token;
+          saveTabControlToken(msg.control_token);
+        }
         setTurnError("");
         return;
       }
@@ -433,6 +495,7 @@ export default function App() {
           setConnected(true);
         }
         if (typeof msg.control_token === "string" && msg.control_token) {
+          controlToken.current = msg.control_token;
           saveTabControlToken(msg.control_token);
         }
         if (typeof msg.turn_id === "number" && msg.turn_id > lastKnownTurnIdRef.current) {
@@ -458,6 +521,7 @@ export default function App() {
         interactionTick.current++;
         const modeChanged = modeRef.current !== msg.mode || epochRef.current !== msg.mode_epoch;
         if (modeChanged) {
+          closeMemory();
           performanceTrack.cancel(epochRef.current);
           clearPlaybackUi();
           cancelSpeech();
@@ -473,6 +537,9 @@ export default function App() {
         epochRef.current = msg.mode_epoch;
         player.syncEpoch(msg.mode_epoch);
         if (nextIsCtrl) stopWaitingTurn(msg.mode_epoch, msg.turn_id);
+        if (nextIsCtrl && msg.mode === "private" && memoryEpoch.current === msg.mode_epoch) {
+          send({ type: "memory.list", mode_epoch: msg.mode_epoch });
+        }
         setSnapshot(msg);
         return;
       }
@@ -505,13 +572,22 @@ export default function App() {
         return;
       }
       if (msg.mode_epoch !== epochRef.current || (msg.obs_id && msg.obs_id !== observation.current?.id)) return;
+      if (msg.type === "memory.items") {
+        if (isControllerRef.current && modeRef.current === "private" && msg.mode === "private"
+            && memoryEpoch.current === msg.mode_epoch && Array.isArray(msg.items)) {
+          setMemoryItems(msg.items.filter((item: MemoryItem) => item && typeof item.content === "string" && typeof item.slot_key === "string"));
+        }
+        return;
+      }
       if (["segment.text", "segment.begin", "audio.chunk", "segment.end", "turn.done", "turn.error"].includes(msg.type)) {
+        if (observation.current?.manual && !msg.obs_id) return;
         if (msg.mode !== modeRef.current || (msg.mode === "private" && !isControllerRef.current) ||
             !Number.isSafeInteger(msg.turn_id) || msg.turn_id <= minAcceptedTurnIdRef.current ||
             msg.turn_id < lastKnownTurnIdRef.current) return;
         if (!msg.obs_id && stopWaitingTurn(msg.mode_epoch, msg.turn_id)) return;
         lastKnownTurnIdRef.current = msg.turn_id;
         if (msg.obs_id && observation.current) observation.current.turnId = msg.turn_id;
+        if (msg.obs_id) setLooking(false);
       }
       interactionTick.current++;
       if (msg.type === "segment.text") {
@@ -538,7 +614,7 @@ export default function App() {
         const ok = player.beginSegment(msg.mode_epoch, msg.turn_id, msg.segment_id, msg.text);
         if (!ok) return;
         const key = `${msg.mode_epoch}-${msg.turn_id}-${msg.segment_id}`;
-        pendingSegmentsRef.current.set(key, { text: msg.text, mode: msg.mode });
+        pendingSegmentsRef.current.set(key, { text: msg.text, mode: msg.mode, emotion: normalizePhraseEmotion(msg.emotion) });
         showText(key, msg.text, msg.mode);
       } else if (msg.type === "audio.chunk") {
         player.enqueuePcmBase64(
@@ -552,7 +628,10 @@ export default function App() {
         player.markSegmentEnd(msg.mode_epoch, msg.turn_id, msg.segment_id);
       } else if (msg.type === "obs.candidate") {
         const obs = observation.current;
-        if (!obs || obs.id !== msg.obs_id || modeRef.current !== "private" || (obs.fromCamera && !objectVisible.current)) return;
+        if (!obs || obs.id !== msg.obs_id || !isControllerRef.current || modeRef.current !== "private"
+            || (!obs.manual && (!objectVisible.current || holdingSpeech.current || performanceTrack.waiting
+              || pendingSegmentsRef.current.size || player.isPlaying))) return;
+        window.clearTimeout(photoTimer.current);
         ws.send(
           JSON.stringify({
             type: "obs.accept",
@@ -560,11 +639,15 @@ export default function App() {
             mode_epoch: msg.mode_epoch,
           })
         );
+      } else if (msg.type === "obs.error" && observation.current) {
+        if (observation.current.manual) setTurnError("这次没能看清，再给我看一眼吧。");
+        endObject();
       }
     };
 
     return () => {
       window.clearTimeout(retryTimer);
+      window.clearTimeout(photoTimer.current);
       window.clearTimeout(subtitleTimer.current);
       if (wsRef.current === ws) wsRef.current = null;
       firstSpeech.clear();
@@ -575,19 +658,22 @@ export default function App() {
       player.dispose();
       ws.close();
     };
-  }, [connectionAttempt, cancelSpeech, endObject, objectVisible, purgePrivateUi, send, performanceTrack, clearPlaybackUi, firstSpeech, stopWaitingTurn]);
+  }, [connectionAttempt, cancelSpeech, endObject, objectVisible, purgePrivateUi, send, performanceTrack, clearPlaybackUi, firstSpeech, stopWaitingTurn, closeMemory]);
 
   const sendMessage = (textOverride?: string) => {
-    if (sendText(textOverride ?? input, epochRef.current) && !textOverride) setInput("");
+    if (sendText(textOverride ?? input, epochRef.current)) {
+      cancelSpeech();
+      if (!textOverride) setInput("");
+    }
   };
 
   // When camera is enabled, require fresh consecutive single-face confirmation (rejects frozen frames)
   const isController = connected && snapshot.is_controller === true;
   const canChat = connected && (isController || snapshot.mode === "public");
-  const micReason = !speech.supported ? "浏览器不支持语音识别，请使用文字"
-    : snapshot.mode === "private" && speech.localSupport !== "available"
-      ? speech.localSupport === "checking" ? "正在检查本机中文识别" : "本机离线中文识别不可用，请使用文字"
-      : "";
+  const micReason = snapshot.mode === "private"
+    ? speech.localSupport === "checking" ? "正在检查本机中文识别"
+      : speech.localSupport === "available" ? "" : "本机听写服务与浏览器离线中文识别均不可用，请使用文字"
+    : speech.browserSupported ? "" : "浏览器不支持语音识别，请使用文字";
   const freshSingleFace = isFreshSingleFace(faceState);
   const canResumePrivate = connected && isController && (cameraEnabled ? freshSingleFace : true);
 
@@ -599,7 +685,7 @@ export default function App() {
 
   const handleSimulateMug = () => {
     playerRef.current?.unlock();
-    const obsId = beginObject("猫猫杯", "");
+    const obsId = beginObject("猫猫杯", "", true);
     if (!obsId) return;
     gazeRef.current = { x: -0.55, y: -0.05, leanIn: 0.85, glanceMode: "object" };
     window.setTimeout(() => {
@@ -687,6 +773,7 @@ export default function App() {
 
   const readInteraction = useCallback(() => ({
     tick: interactionTick.current,
+    mode: modeRef.current,
     active: performanceTrack.waiting || holdingSpeech.current || !!observation.current || modeRef.current === "public" || !!playerRef.current?.isPlaying,
     mouth: playerRef.current?.getMouthFrame() ?? 0,
   }), [performanceTrack]);
@@ -765,8 +852,12 @@ export default function App() {
           {!cameraEnabled ? (
             <button onClick={() => void startCamera()}>打开摄像头</button>
           ) : (
-            <button onClick={stopCamera}>关闭摄像头 ({faceState.faceCount} 人)</button>
+            <button onClick={() => { endObject(); stopCamera(); }}>关闭摄像头 ({faceState.faceCount} 人)</button>
           )}
+          {isController && snapshot.mode === "private" && cameraEnabled &&
+            <button type="button" disabled={!freshSingleFace} title="把当前画面发给已配置的视觉模型" onClick={captureForReview}>给她看一眼</button>}
+          {isController && snapshot.mode === "private" &&
+            <button type="button" aria-expanded={memoryOpen} aria-controls="private-memory" onClick={toggleMemory}>记忆管理</button>}
           {snapshot.mode === "private" ? (
             <button disabled={!connected} onClick={() => triggerPrivacyCut(0)}>切换到公开模式</button>
           ) : (
@@ -780,12 +871,27 @@ export default function App() {
             </button>
           )}
           <button aria-expanded={inspectOpen} aria-controls="debug-drawer" onClick={() => {
+            closeMemory();
             if (!inspectOpen && connected) void refreshHealth();
             setInspectOpen(!inspectOpen);
             if (inspectOpen) setCalStep(null);
           }}>演示与调试</button>
         </div>
       </header>
+
+      {memoryOpen && isController && snapshot.mode === "private" && (
+        <aside className="inspect-panel memory-panel" id="private-memory" aria-label="记忆管理">
+          <h2>她记得的事</h2>
+          {memoryItems === null ? <p>正在读取…</p> : !memoryItems.length ? <p>还没有记下的事。</p> :
+            <ul>{memoryItems.map(item => <li key={item.slot_key}>
+              <span>{item.content}</span>
+              <button type="button" aria-label={`删除「${item.content}」`} onClick={() => {
+                if (isControllerRef.current && modeRef.current === "private" && memoryEpoch.current === epochRef.current)
+                  send({ type: "memory.delete", mode_epoch: epochRef.current, slot_key: item.slot_key });
+              }}>删除</button>
+            </li>)}</ul>}
+        </aside>
+      )}
 
       {/* 3-point gaze calibration guide */}
       {calStep !== null && (
@@ -830,6 +936,8 @@ export default function App() {
               <div key={channel}><strong>{{ chat: "Chat · 对话", vision: "Vision · 看物", tts: "TTS · 语音" }[channel]}</strong>
                 <span>{providerLabel(health.providers[channel])}</span></div>
             )) : !connected ? "等待后端连接" : healthError ? "无法读取服务状态" : "正在查询服务状态…"}
+            {health?.capabilities && <div><strong>STT · 本机听写</strong>
+              <span>{health.capabilities.local_stt ? "本机听写接口可用" : "本机听写接口未就绪"}</span></div>}
           </div>
           <fieldset disabled={!isController} className="drawer-actions">
             <legend>演示操作</legend>
@@ -998,6 +1106,7 @@ export default function App() {
         </form>
         <div className="conversation-status" role={turnError ? "alert" : "status"}>
           {turnError || speech.error || (audioBlocked ? "浏览器暂停了声音，点击页面即可继续播放。"
+            : speech.transcribing ? "正在本机听写…" : looking ? "正在看你展示的东西…"
             : waitPhase === "preparing" && liveSubtitle ? waitText : micReason)}
         </div>
         <div className="credit-line">

@@ -6,11 +6,13 @@ from dataclasses import dataclass
 from sqlite3 import Row
 from typing import TYPE_CHECKING, NamedTuple
 
+from .facts import needs_topic_upgrade
+
 if TYPE_CHECKING:
     from .memory import DomainMemoryStore
 
 PRIVATE = "private_chat"
-FACT_VERSION = 2
+FACT_VERSION = 3
 RAW_SLOTS = {"", "pref:budget", "pref:gift", "pref:allergy", "pref:user_like", "pref:roommate_like"}
 
 
@@ -55,6 +57,17 @@ def migrate_private_rows(store: DomainMemoryStore, extractor) -> int:
     ).fetchall()
     if not dirty:
         return 0
+    # A v2 product is already a projection, not another user utterance. Only upgrade
+    # still-active rows with explicit new field evidence (including slotless names).
+    certified = [r["id"] for r in dirty if r["extractor_version"] == 2 and (
+        r["status"] != "active" or not needs_topic_upgrade(r["slot_key"], r["content"])
+    )]
+    if certified:
+        c.executemany("UPDATE memories SET extractor_version=? WHERE id=?", ((FACT_VERSION, i) for i in certified))
+        certified_ids = set(certified)
+        dirty = [r for r in dirty if r["id"] not in certified_ids]
+        if not dirty:
+            return 0
 
     all_rows = {r["id"]: r for r in c.execute("SELECT * FROM memories WHERE source_type=?", (PRIVATE,))}
     events = {e["seq"]: e for e in c.execute("SELECT * FROM slot_events WHERE source_type=?", (PRIVATE,))}
@@ -68,7 +81,11 @@ def migrate_private_rows(store: DomainMemoryStore, extractor) -> int:
     }
 
     def row_order(r: Row) -> tuple[int, int, int]:
-        e = events.get(r["event_seq"])
+        seq = r["event_seq"]
+        e = events.get(seq)
+        if e is None and seq is not None:
+            # A conditional forget may see an assertion just projected from an older source row.
+            e = c.execute("SELECT * FROM slot_events WHERE seq=?", (seq,)).fetchone()
         return event_order(e) if e is not None else (0, parent_of.get(r["id"], r["id"]), 0)
 
     latest: dict[str, tuple[int, int, int]] = {}
@@ -95,7 +112,15 @@ def migrate_private_rows(store: DomainMemoryStore, extractor) -> int:
         ops, structured = ([], False)
         if r["slot_key"] in RAW_SLOTS and r["status"] in ("active", "superseded"):
             ops, structured = extractor(r["content"], event, preserve_unmatched=True)
-        plans[r["id"]] = SourceRow(r, ops, structured and bool(ops), event)
+            # Older writers also projected a pure preference into the gift slot. Preserve
+            # an already materialized same-event pair without replaying either as a new plan.
+            if r["slot_key"] == "pref:gift" and len(ops) == 1 and ops[0][0] == "add":
+                _, _, content, slot, _ = ops[0]
+                if slot.startswith(("pref:user_like:", "pref:roommate_like:")) and siblings.get(
+                    (r["event_id"], slot, content.strip())
+                ) and content.strip() == r["content"].strip():
+                    ops, structured = [], False
+        plans[r["id"]] = SourceRow(r, ops, structured, event)
 
     # Only retire v1 products if we can actually reconstruct the originating row.
     projections = {child for child, parent in parent_of.items() if plans[parent].structured}
@@ -166,9 +191,17 @@ def migrate_private_rows(store: DomainMemoryStore, extractor) -> int:
         retired = r["status"] == "superseded" and rid not in split_parents
         primary_replaced = bool(primary) and latest.get(primary, (-1, 0, 0)) > row_order(r)
         for idx, op in enumerate(plan.ops, 1):
+            origin = Origin(source_seq, rid, idx)
+            if op[0] in ("forget_value", "forget_entity"):
+                target = store._private_forget_target(op)
+                if not retired and target is not None:
+                    slot, match = target
+                    if origin.order >= latest.get(slot, (-1, 0, 0)) and (match is None or origin.order >= row_order(match)):
+                        store._withdraw_in_tx(PRIVATE, slot, match, plan.event, r["created_at"], origin)
+                        observe(slot, origin.order)
+                continue
             add = op[0] == "add"
             slot = op[3] if add else op[1]
-            origin = Origin(source_seq, rid, idx)
             own = plan.own_fact(op)
             if retired and (slot == primary or not primary_replaced):
                 # The original row was withdrawn. Leave it out of retrieval. Only

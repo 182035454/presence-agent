@@ -13,6 +13,7 @@ import uvicorn
 from websockets.asyncio.client import connect
 
 from app import main
+from app import local_stt
 from app.config import Settings
 from app.memory import DomainMemoryStore
 from app.providers import ModelAdapters
@@ -115,6 +116,186 @@ async def inspect_state(address):
 
 def spoken(store):
     return [(row.turn_id, row.text) for row in store.load_recent_turns() if row.role == "assistant"]
+
+
+def test_private_memory_management_is_unicast_and_epoch_bound(backend):
+    store = backend.private_memory
+    backend.session.start_user_turn("我喜欢薄荷茶", 1)
+
+    async def run():
+        async with loopback() as address, tab(address) as (owner, _), tab(address) as (peer, _):
+            key = "pref:user_like:薄荷茶"
+            for action in ("memory.list", "memory.delete"):
+                await send(peer, action, mode_epoch=1, slot_key=key)
+                frames = await barrier(peer)
+                assert any(f["type"] == "control.denied" and f["action"] == action for f in frames)
+                assert "薄荷茶" not in json.dumps(frames, ensure_ascii=False)
+            await send(owner, "memory.list", mode_epoch=1)
+            listed = (await through(owner, "memory.items"))[-1]
+            assert (listed["mode"], listed["mode_epoch"]) == ("private", 1)
+            key = next(i["slot_key"] for i in listed["items"] if "薄荷茶" in i["content"])
+            await send(peer, "privacy.cut", mode_epoch=1)
+            await through(owner, "mode.state", mode="public")
+            for action, epoch in (("memory.delete", 1), ("memory.list", 2)):
+                await send(owner, action, mode_epoch=epoch, slot_key=key)
+                frames = await barrier(owner)
+                assert any(f["type"] == "control.denied" and f["action"] == action for f in frames)
+                assert "薄荷茶" not in json.dumps(frames, ensure_ascii=False)
+            await send(owner, "resume.private", mode_epoch=2)
+            await through(owner, "mode.state", mode_epoch=3)
+            await send(owner, "memory.delete", mode_epoch=1, slot_key=key)
+            await through(owner, "control.denied", action="memory.delete")
+            assert store.search("薄荷茶")
+            await send(owner, "memory.delete", mode_epoch=3, slot_key=key)
+            assert (await through(owner, "memory.items"))[-1]["items"] == []
+            assert (await through(owner, "mode.state"))[-1]["private_memory_count"] == 0
+            assert not store.search("薄荷茶")
+            assert "我喜欢薄荷茶" not in str(backend.session.build_chat_messages("我平时喝什么？"))
+            assert not any(f["type"] == "memory.items" for f in await barrier(peer))
+            assert "薄荷茶" not in json.dumps(await inspect_state(address), ensure_ascii=False)
+    asyncio.run(run())
+
+
+def test_auto_observation_waits_for_playback_ack_but_manual_can_replace_turn(backend, monkeypatch):
+    async def reply(*args, **kwargs):
+        yield "正在给你讲一个故事。"
+
+    monkeypatch.setattr(backend.adapters, "generate_reply", reply)
+
+    async def run():
+        async with loopback() as address, tab(address) as (ws, _):
+            await send(ws, "user.message", mode_epoch=1, text="讲故事吧")
+            await through(ws, "turn.done", turn_id=1)
+            for obs_id, manual in (("auto", False), ("manual", True)):
+                tag = {"mode_epoch": 1, "obs_id": obs_id}
+                await send(ws, "obs.begin", **tag, label="cup", manual=manual)
+                await send(ws, "obs.frame", **tag, label="book", crop_b64="AQ==")
+                # The initial declaration owns both the label and the manual flag.
+                await through(ws, "obs.candidate", **tag)
+                await send(ws, "obs.accept", **tag, manual=True, summary="伪造的眼镜")
+                if manual:
+                    frames = await through(ws, "turn.done", obs_id=obs_id)
+                    assert any(f["type"] == "segment.begin" for f in frames)
+                else:
+                    assert not any(f["type"] == "segment.text" for f in await barrier(ws))
+                    assert backend.session.turn_id == 1
+                    assert not backend.private_memory.search("陶瓷杯")
+            contents = [row["content"] for row in backend.private_memory.list_recent()]
+            assert any("陶瓷杯" in item for item in contents)
+            assert not any("伪造" in item or "书" in item for item in contents)
+    asyncio.run(run())
+
+
+def test_observation_context_uses_recent_topic_and_keeps_distinct_instances(backend):
+    s = backend.session
+    s.private_memory.add_fact("cat", "室友生日礼物预算200元", "private_chat", "old", slot_key="pref:budget")
+    s.private_memory.add_fact("orchid", "用户的蝴蝶兰在书房", "private_chat", "plant", slot_key="plant")
+    s.start_user_turn("刚才那盆蝴蝶兰长新根了吗？", 1)
+    system = s.build_observation_reply_messages("potted plant", "叶子边长出一小截新根")[0]["content"]
+    assert "蝴蝶兰在书房" in system
+    assert "生日礼物预算200元" not in system
+    for index, summary in enumerate(("红盖保温瓶", "蓝色透明水瓶", "蓝色透明水瓶")):
+        oid = f"bottle-{index}"
+        assert s.begin_observation(oid, "bottle", 1)
+        assert s.commit_observation(oid, summary, epoch=1)
+    bottles = [r["content"] for r in s.private_memory.list_recent() if r["source_type"] == "visual_observation"]
+    assert len(bottles) == 2 and all(any(term in row for row in bottles) for term in ("红盖", "蓝色"))
+
+
+def test_automatic_object_can_respond_after_a_partly_streamed_voice_fails(backend, monkeypatch):
+    async def broken_audio(sentence):
+        yield 0, "AAA=", 1, 24000
+        raise RuntimeError("synthetic voice stopped")
+
+    monkeypatch.setattr(backend.adapters, "stream_voice_pcm_with_rate", broken_audio)
+
+    async def run():
+        async with loopback() as address, tab(address) as (ws, _):
+            await send(ws, "user.message", mode_epoch=1, text="继续聊")
+            await through(ws, "turn.error", source="tts")
+            await through(ws, "turn.done")
+            tag = {"mode_epoch": 1, "obs_id": "after-failed-audio"}
+            await send(ws, "obs.begin", **tag, label="cup")
+            await send(ws, "obs.frame", **tag, crop_b64="AQ==")
+            await through(ws, "obs.candidate")
+            await send(ws, "obs.accept", **tag)
+            await through(ws, "segment.text", **tag)
+            assert not spoken(backend.private_memory)
+    asyncio.run(run())
+
+
+def test_manual_replay_does_not_invent_a_book(backend):
+    result = asyncio.run(backend.adapters.inspect_object("物品", "AQ=="))
+    assert "书" not in result.summary and ("演示" in result.summary or "不确定" in result.summary)
+
+
+def test_replay_answers_the_asked_budget_even_after_forgetting_another(backend):
+    s = backend.session
+    for text in ("生日礼物预算200元", "租房预算3000元"):
+        s.start_user_turn(text, 1)
+    def ask(text):
+        s.start_user_turn(text, 1)
+        return ModelAdapters._replay_reply(s.build_chat_messages(text), "private")
+    assert "200" in ask("生日礼物预算多少？")
+    s.start_user_turn("忘掉我的租房预算", 1)
+    missing = ask("现在租房预算是多少？")
+    assert "没" in missing and "200" not in missing and "3000" not in missing
+
+
+def test_real_controller_binding_guards_http_audio_through_cut_disconnect_and_reclaim(backend, monkeypatch, tmp_path):
+    import io
+    import wave
+
+    cfg = Settings(data_dir=tmp_path, provider_mode="replay", tts_provider="synthetic",
+                   stt_base_url="http://127.0.0.1:1/v1", cors_origins=(ORIGIN,))
+    monkeypatch.setattr(backend, "settings", cfg)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav:
+        wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        wav.writeframes(bytes(320))
+    audio = buf.getvalue()
+
+    async def run():
+        entered, finish = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def transcribe(base, settings, wav):
+            assert wav.read() == audio
+            calls.append(1)
+            entered.set()
+            await finish.wait()
+            return "隔离测试转写"
+
+        monkeypatch.setattr(local_stt, "_transcribe", transcribe)
+        async with loopback() as address, tab(address) as (owner, first), tab(address) as (peer, _), \
+                httpx.AsyncClient(base_url=f"http://{address}", trust_env=False) as http:
+            async def upload(token, epoch):
+                return await http.post("/api/stt/transcribe", params={"mode_epoch": epoch}, content=audio,
+                                       headers={"X-Control-Token": token, "Content-Type": "audio/wav", "Origin": ORIGIN})
+            token = first["control_token"]
+            assert (await upload("invalid", 1)).status_code == 403 and not calls
+            pending = asyncio.create_task(upload(token, 1))
+            await asyncio.wait_for(entered.wait(), 2)
+            await send(peer, "privacy.cut", mode_epoch=1)
+            await through(owner, "mode.state", mode="public")
+            finish.set()
+            response = await pending
+            assert response.status_code == 409 and "转写" not in response.text
+            assert (await upload(token, 2)).status_code == 403
+            await send(owner, "resume.private", mode_epoch=2)
+            await through(owner, "mode.state", mode_epoch=3)
+            assert (await upload(token, 1)).status_code == 403
+            assert (await upload(token, 3)).json()["text"] == "隔离测试转写"
+            await owner.close()
+            await through(peer, "mode.state", controller_online=False)
+            assert (await upload(token, 3)).status_code == 403
+            await send(peer, "control.reclaim", mode_epoch=3)
+            renewed = (await through(peer, "control.granted"))[-1]["control_token"]
+            assert (await upload(token, 3)).status_code == 403
+            assert (await upload(renewed, 3)).json()["text"] == "隔离测试转写"
+            assert len(calls) == 3
+            assert "转写" not in json.dumps(await inspect_state(address), ensure_ascii=False)
+    asyncio.run(run())
 
 
 def test_controller_online_in_websocket_snapshots_tracks_the_connected_owner(backend):

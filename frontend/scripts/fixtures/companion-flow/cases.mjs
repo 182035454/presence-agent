@@ -435,7 +435,33 @@ async function demotion(app) {
   check(chat().includes("公开回复仍然可见"), "Public replies also disappeared for the spectator");
 }
 
+async function memoryPrivacy(app) {
+  const secret = "秘密的红茶预算";
+  const key = "pref:budget:红茶";
+  const reply = { type: "memory.items", mode: "private", mode_epoch: 1, items: [{ slot_key: key, content: secret }] };
+  check(!app.ws.sent.some(f => f.type === "memory.list"), "Private facts fetched before opening");
+  await click(button(/记忆管理/));
+  check(app.ws.sent.some(f => f.type === "memory.list" && f.mode_epoch === 1), "Open did not request private facts");
+  await app.receive(reply);
+  check(host.innerText.includes(secret), "Active fact was not displayed");
+  await click(button(/删除|忘掉/));
+  check(app.ws.sent.some(f => f.type === "memory.delete" && f.slot_key === key && f.mode_epoch === 1), "Wrong delete scope");
+  await app.receive({ ...reply, items: [] });
+  check(!host.textContent.includes(secret), "Deleted fact remained");
+  await app.receive(reply);
+  await click(await findAction(cutName));
+  check(!host.textContent.includes(secret), "Private memory survived local cut");
+  await app.receive(reply, state({ mode: "public", mode_epoch: 2, is_controller: true }));
+  check(!host.textContent.includes(secret) && !button(/记忆管理/), "Late private listing restored public UI");
+  await app.receive(state({ mode_epoch: 3 }), { ...reply, mode_epoch: 3 });
+  check(!host.textContent.includes(secret), "Unsolicited listing reopened a closed manager");
+  await click(button(/记忆管理/));
+  await app.receive({ ...reply, mode_epoch: 3 }, state({ mode_epoch: 3, is_controller: false }), { ...reply, mode_epoch: 3 });
+  check(!host.textContent.includes(secret) && !button(/记忆管理/), "Demoted tab retained memory contents");
+}
+
 const cases = [
+  ["私聊主控展开后可删记忆，切公开和降级后丢弃迟到列表", memoryPrivacy],
   ["空聊天、首条消息、切公开、恢复再发，舞台矩形精确相同", stableStage],
   ["非空字幕与可见聊天记录及整个输入区相交面积为零", separateSubtitleAndChat],
   ["调试默认收起，展开和收回会改变可见内容", debugPanel,

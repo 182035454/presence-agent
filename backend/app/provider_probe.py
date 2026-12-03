@@ -36,7 +36,7 @@ def _exchange(url, kind, headers):
     # http.client connects directly, does not use environment proxies or follow redirects.
     tls = url.scheme in {"https", "wss"}
     cls = http.client.HTTPSConnection if tls else http.client.HTTPConnection
-    method = "HEAD" if kind == "speech" else "GET"
+    method = "HEAD" if kind in {"speech", "transcriptions"} else "GET"
     with closing(cls(url.hostname, url.port, timeout=_TIMEOUT)) as conn:
         conn.set_debuglevel(0)
         conn.request(method, url.path or "/", headers=headers)
@@ -78,11 +78,58 @@ def _interpret(kind, code, headers, body, model, nonce):
     return "degraded", "handshake_rejected" if kind == "websocket" else "endpoint_rejected"
 
 
+def _health_document(code, body):
+    if code == 200 and len(body) <= _MAX_CATALOG:
+        try:
+            doc = json.loads(body)
+            if isinstance(doc, dict):
+                return doc
+        except (ValueError, RecursionError):
+            pass
+    return None
+
+
+def _advertises_stt(health):
+    capabilities = health.get("capabilities") if health else None
+    return (isinstance(capabilities, dict) and health.get("ok") is True and capabilities.get("stt") is True
+            and all(health.get(flag, True) is True for flag in ("stt", "stt_available", "asr_available", "asr_enabled")))
+
+
 async def probe_providers(cfg: Settings, *, exchange=None) -> dict:
     send = _exchange if exchange is None else exchange
     secrets = tuple(key.strip().casefold() for key in (
-        cfg.chat_api_key, cfg.vision_api_key, cfg.tts_api_key, cfg.dashscope_api_key, cfg.admin_reset_token
+        cfg.chat_api_key, cfg.vision_api_key, cfg.tts_api_key, cfg.stt_api_key, cfg.dashscope_api_key, cfg.admin_reset_token
     ) if key and key.strip())
+    deadline = monotonic() + _TIMEOUT
+    stt_url = cfg.local_stt_endpoint()
+    shared_gate = (stt_url is not None and cfg.tts_provider == "jingjing"
+                   and (not cfg.stt_base_url or cfg.stt_base_url == cfg.tts_base_url))
+    shared_health = None
+
+    async def probe_stt(known_health=None):
+        if stt_url is None:
+            return False
+        key = cfg.stt_api_key.strip()
+        headers = {"Authorization": "Bearer " + key} if key else {}
+        async def request(path, kind):
+            return await asyncio.wait_for(asyncio.to_thread(send, stt_url._replace(path=path), kind, headers),
+                                          max(0.0, deadline - monotonic()))
+
+        try:
+            code, metadata, _ = await request(stt_url.path.rstrip("/") + "/audio/transcriptions", "transcriptions")
+            allow = metadata.get("Allow", metadata.get("allow", ""))
+            methods = {method.strip().upper() for method in allow.split(",")}
+            if code == 200:
+                return {"POST", "HEAD"} <= methods
+            if not cfg.stt_base_url or code != 405 or "POST" not in methods:
+                return False
+            # Standalone ASR exposes a POST-only FastAPI route and reports model loading in /health.
+            if known_health is None:
+                code, _, body = await request("/health", "health")
+                known_health = _health_document(code, body)
+            return bool(known_health and known_health.get("stt") is True and known_health.get("ok", True) is True)
+        except Exception:
+            return False
 
     def safe_id(value):
         if (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,191}", value)
@@ -91,6 +138,7 @@ async def probe_providers(cfg: Settings, *, exchange=None) -> dict:
         return value
 
     async def one(channel):
+        nonlocal shared_health
         start = monotonic()
         row = {"channel": channel, "host": None, "model": None}
         if channel == "tts":
@@ -158,17 +206,18 @@ async def probe_providers(cfg: Settings, *, exchange=None) -> dict:
             response = await asyncio.wait_for(asyncio.to_thread(send, url, kind, headers), _TIMEOUT)
             if kind == "speech" and local and response[0] in (405, 501):
                 # Check the same local gate without waking its GPU worker.
+                if shared_gate:
+                    shared_health = {}
                 health_url = url._replace(path="/health")
                 response = await asyncio.wait_for(
                     asyncio.to_thread(send, health_url, "health", headers), max(0, _TIMEOUT - (monotonic() - start))
                 )
                 code, _, body = response
                 if code == 200:
-                    try:
-                        health = json.loads(body)
-                    except (ValueError, RecursionError):
-                        health = None
-                    if not isinstance(health, dict) or health.get("ok") is not True:
+                    health = _health_document(code, body)
+                    if shared_gate and cfg.stt_api_key == cfg.tts_api_key:
+                        shared_health = health or {}
+                    if health is None or health.get("ok") is not True:
                         return finish("degraded", "invalid_health")
                     for field in ("backend_ready", "warming"):
                         if isinstance(health.get(field), bool):
@@ -185,8 +234,22 @@ async def probe_providers(cfg: Settings, *, exchange=None) -> dict:
             return finish("unreachable", "connection_failed")
         return finish(status, error)
 
-    rows = await asyncio.gather(*(one(c) for c in ("chat", "vision", "tts")))
+    async def speech_channels():
+        if shared_gate:
+            tts = await one("tts")
+            if shared_health is not None:
+                if cfg.stt_base_url and shared_health.get("gate") is not True and "stt" in shared_health:
+                    return tts, await probe_stt(shared_health)
+                return tts, _advertises_stt(shared_health)
+            if tts["status"] != "ready":
+                return tts, False
+            return tts, await probe_stt()
+        return await asyncio.gather(one("tts"), probe_stt())
+
+    chat, vision, (tts, stt_ready) = await asyncio.gather(one("chat"), one("vision"), speech_channels())
+    rows = (chat, vision, tts)
     return {"overall_ready": all(r["status"] in _READY for r in rows),
             "live_ready": all(r["status"] == "ready" and r.get("backend_ready", True) for r in rows),
             "is_replay": cfg.provider_mode == "replay",
+            "capabilities": {"local_stt": stt_ready},
             "providers": {r["channel"]: r for r in rows}}

@@ -1,9 +1,10 @@
 import * as THREE from "three";
-import { mouthWeights, type MouthFrame } from "../audio/lipSyncEngine.ts";
+import { mouthWeights, PMX_MOUTH, type MouthFrame } from "../audio/lipSyncEngine.ts";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { VRMExpressionMorphTargetBind, VRMLoaderPlugin, VRMUtils, type VRM, type VRMHumanBoneName } from "@pixiv/three-vrm";
+import { VRMLoaderPlugin, VRMUtils, type VRM, type VRMHumanBoneName } from "@pixiv/three-vrm";
 import { VRMLookAtQuaternionProxy } from "@pixiv/three-vrm-animation";
 import type { MmdPhysicsProfile, PhysicsStats } from "./pmxPhysicsProfile.ts";
+import { bindPmxFace, bindVrmFace, unitWeight, type RigEmotion } from "./faceBindings.ts";
 
 export interface AvatarSource { format: "vrm" | "pmx"; url: string; name: string; profile?: MmdPhysicsProfile }
 
@@ -56,7 +57,7 @@ export interface AvatarRig {
   root: THREE.Object3D;
   bones: Bones;
   rest?: Partial<Record<ArmJoint, ArmRest>>;
-  express(mouth: number | MouthFrame, blink: number, happy: number): void;
+  express(mouth: number | MouthFrame, blink: number, happy: number, emotion?: RigEmotion): void;
   update(delta: number): void;
   resetPhysics?(): void;
   dispose(): void;
@@ -69,16 +70,16 @@ async function mmdRig(mesh: THREE.SkinnedMesh, profile: MmdPhysicsProfile = "por
   const mouthIndex = morphs.get("あ") ?? morphs.get("a") ?? morphs.get("啊");
   let usingVowels = false;
   const blinkIndex = morphs.get("まばたき") ?? morphs.get("眨眼") ?? morphs.get("blink");
-  const happyIndex = morphs.get("口角上げ") ?? morphs.get("にこり");
+  const face = bindPmxFace(mesh, morphs, [mouthIndex, blinkIndex, ...Object.values(PMX_MOUTH).map(name => morphs.get(name))]);
   return {
     root: mesh, bones: getMmdBones(mesh), physicsStats: physics.stats,
-    express(mouth, blink, happy) {
+    express(mouth, blink, happy, emotion) {
       if (typeof mouth === "number") {
         if (usingVowels) for (const key of ["い", "う", "え", "お"]) {
           const index = morphs.get(key);
           if (index !== undefined) mesh.morphTargetInfluences![index] = 0;
         }
-        if (mouthIndex !== undefined) mesh.morphTargetInfluences![mouthIndex] = THREE.MathUtils.clamp(Number.isFinite(mouth) ? mouth : 0, 0, 1);
+        if (mouthIndex !== undefined) mesh.morphTargetInfluences![mouthIndex] = unitWeight(mouth);
       } else {
         for (const [key, weight] of Object.entries(mouthWeights(mouth, "pmx"))) {
           const index = key === "あ" ? mouthIndex : morphs.get(key);
@@ -86,8 +87,9 @@ async function mmdRig(mesh: THREE.SkinnedMesh, profile: MmdPhysicsProfile = "por
         }
       }
       usingVowels = typeof mouth !== "number";
-      if (blinkIndex !== undefined) mesh.morphTargetInfluences![blinkIndex] = THREE.MathUtils.clamp(blink, 0, 1);
-      if (happyIndex !== undefined) mesh.morphTargetInfluences![happyIndex] = THREE.MathUtils.clamp(happy, 0, 1);
+      if (blinkIndex !== undefined) mesh.morphTargetInfluences![blinkIndex] = unitWeight(blink);
+      face.clear();
+      face.apply(happy, emotion);
     },
     update(delta) { physics?.update(delta); },
     resetPhysics() { physics?.reset(); },
@@ -133,14 +135,18 @@ export async function loadAvatar(source: AvatarSource, lookTarget: THREE.Object3
   }
   const expressions = vrm.expressionManager;
   let usingVowels = false;
-  const smile = expressions?.getExpression("happy");
-  const smileShapes = smile?.isBinary ? smile.binds.filter(bind => bind instanceof VRMExpressionMorphTargetBind) : [];
+  const face = bindVrmFace(vrm);
+  let smile = 0;
+  let mood: RigEmotion | undefined;
+  const blinkBoth = expressions?.getExpression("blink");
   return {
     vrm, root: vrm.scene, bones,
     dispose() { VRMUtils.deepDispose(vrm.scene); },
-    express(mouth, blink, happy) {
+    express(mouth, blink, happy, emotion) {
+      smile = happy;
+      mood = emotion;
       if (typeof mouth === "number") {
-        const open = THREE.MathUtils.clamp(Number.isFinite(mouth) ? mouth : 0, 0, 1);
+        const open = unitWeight(mouth);
         expressions?.setValue("aa", open);
         expressions?.setValue("ih", open * 0.25);
         if (usingVowels) for (const key of ["ou", "ee", "oh"]) expressions?.setValue(key, 0);
@@ -148,15 +154,15 @@ export async function loadAvatar(source: AvatarSource, lookTarget: THREE.Object3
         for (const [key, weight] of Object.entries(mouthWeights(mouth, "vrm"))) expressions?.setValue(key, weight);
       }
       usingVowels = typeof mouth !== "number";
-      expressions?.setValue("blink", blink);
-      expressions?.setValue("happy", happy);
+      const lid = unitWeight(blink);
+      if (blinkBoth) blinkBoth.weight = lid;
+      expressions?.setValue("blinkLeft", blinkBoth ? 0 : lid);
+      expressions?.setValue("blinkRight", blinkBoth ? 0 : lid);
     },
     update(delta) {
+      face.beforeUpdate();
       vrm.update(delta);
-      // Seed-san's binary smile also switches textures. Below its threshold, blend just the face geometry.
-      if (smile && smile.weight > 0 && smile.outputWeight === 0) {
-        for (const shape of smileShapes) shape.applyWeight(smile.weight);
-      }
+      face.apply(smile, mood);
     },
   };
 }

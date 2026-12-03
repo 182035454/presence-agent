@@ -3,6 +3,7 @@
 // Python 3 and Microsoft Edge. Other platforms report an explicit skip.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -12,6 +13,8 @@ import test, { describe } from "node:test";
 
 const fixture = new URL("./fixtures/companion-flow/", import.meta.url);
 const fixturePath = (name) => fileURLToPath(new URL(name, fixture));
+const projectPython = fileURLToPath(new URL("../../backend/.venv/Scripts/python.exe", import.meta.url));
+const python = existsSync(projectPython) ? projectPython : "python";
 
 async function bundleApp() {
   // Bundle the real App directly in memory. No Vite config, dotenv, public assets or dev server.
@@ -74,12 +77,12 @@ async function runInBrowser({ js, css }, windowSize) {
       server.once("error", reject);
       server.listen(0, "127.0.0.1", resolve);
     });
-    helper = spawn("python", ["-I", "-B", fixturePath("isolated_edge.py"), String(server.address().port), scratch, windowSize], {
+    helper = spawn(python, ["-I", "-B", fixturePath("isolated_edge.py"), String(server.address().port), scratch, windowSize], {
       cwd: scratch, windowsHide: true, stdio: ["pipe", "inherit", "inherit"],
       env: { ...process.env, TEMP: scratch, TMP: scratch, DATA_DIR: data },
     });
     exited = new Promise(resolve => helper.once("close", resolve));
-    helper.once("error", error => report.reject(new Error("Windows companion integration requires python on PATH: " + error.message)));
+    helper.once("error", error => report.reject(new Error("Cannot run the project or PATH Python for the isolated browser: " + error.message)));
     helper.once("exit", code => report.reject(new Error("Isolated browser helper exited before reporting (" + code + ")")));
     watchdog = setTimeout(() => report.reject(new Error("Timed out waiting for the isolated browser report")), 45_000);
     const result = await report.promise;

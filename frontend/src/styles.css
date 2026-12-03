@@ -163,6 +163,10 @@ button:hover,
 
 .replay-notice { font-size: 12px; color: #ffdc90; }
 .inspect-panel h2 { font-size: 15px; margin-bottom: 10px; }
+.memory-panel ul { list-style: none; }
+.memory-panel li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 7px 0; border-top: 1px solid #344052; }
+.memory-panel li span { overflow-wrap: anywhere; }
+.memory-panel li button { flex: none; padding: 3px 8px; }
 .provider-health { margin-bottom: 12px; }
 .provider-health div { display: flex; justify-content: space-between; gap: 8px; padding-block: 3px; }
 .drawer-actions { display: flex; flex-wrap: wrap; gap: 5px; padding: 8px 0; margin-bottom: 6px; border: 0; }

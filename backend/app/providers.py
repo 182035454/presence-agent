@@ -23,12 +23,12 @@ import httpx
 from websockets.asyncio.client import connect
 
 from .config import Settings, is_loopback_url
-from .state import SUMMARY_SYSTEM_PROMPT
+from .facts import is_question_text, topic_query_slots
+from .state import SUMMARY_SYSTEM_PROMPT, UNCERTAIN_VISION
 
 SAMPLE_RATE = 24000
 SENTENCE_END = re.compile(r'''(?:[。！？!?；;\n]+|(?<!\d)\.|\.(?=\D))[”’」』"']*''')
 FIRST_COMMA = re.compile(r"[，、]|(?<![0-9]),(?![0-9])")
-_UNCERTAIN_VISION_RE = re.compile(r"(不确定|看不清|无法辨认|太模糊|未收到画面)")
 
 
 def take_sentences(text: str) -> tuple[list[str], str]:
@@ -387,7 +387,9 @@ class ModelAdapters:
                     summary="一只带猫咪图案的浅色陶瓷杯。",
                     suggested_reply="我看到你手里的浅色猫猫杯啦，图案很可爱。",
                 )
-            return VisionResult(summary="一本书，能看到封面。", suggested_reply="你手里的书我看到了，最近在读它吗？")
+            if "书" in label or label.lower() == "book":
+                return VisionResult(summary="一本书，能看到封面。", suggested_reply="你手里的书我看到了，最近在读它吗？")
+            return VisionResult(summary="不确定（离线演示没有识别这张照片）。", suggested_reply="接入视觉模型后，我就能看看你手里的东西。")
 
         if not crop_b64.strip():
             return VisionResult(
@@ -411,7 +413,7 @@ class ModelAdapters:
                         {
                             "type": "text",
                             "text": (
-                                f"用户举起了一个物品（候选：{label}）。用一句简短客观的中文描述你确实看清的外观细节"
+                                f"请辨认用户手里展示的物品（类别提示：{label}）。忽略人物和背景，用一句中文说出物品名称和确实看清的外观细节"
                                 "（颜色、材质、图案等）；如果画面模糊看不清，直接回答“不确定”，不要编造。"
                             ),
                         },
@@ -428,7 +430,7 @@ class ModelAdapters:
             resp = await client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
             detail = resp.json()["choices"][0]["message"]["content"].strip()
-            if not detail or _UNCERTAIN_VISION_RE.search(detail):
+            if not detail or UNCERTAIN_VISION.search(detail):
                 return VisionResult(
                     summary=detail or "不确定",
                     suggested_reply="画面有点模糊我没太看清，能再拿近一点吗？",
@@ -543,7 +545,7 @@ class ModelAdapters:
                     raise RuntimeError(f"CosyVoice: {header.get('error_code', 'task-failed')}")
 
     @staticmethod
-    def _extract_active_budget(messages: list[dict[str, str]]) -> str | None:
+    def _extract_active_budget(messages: list[dict[str, str]], *, active_facts_only: bool = False) -> str | None:
         """Read ONLY the active budget from L1 active facts or newest user message (never stale summaries)."""
         sys_text = messages[0]["content"] if messages else ""
         if "你记住的私密记忆与共同经历：" in sys_text:
@@ -554,6 +556,8 @@ class ModelAdapters:
             m = re.search(r"(?:预算|价位)[^。，\n]*?(\d+)", facts_block)
             if m:
                 return m.group(1)
+        if active_facts_only:
+            return None
         # Fallback: walk recent user turns newest-first so updated budgets always beat earlier turns
         for msg in reversed(messages[1:]):
             if msg.get("role") != "user":
@@ -577,17 +581,24 @@ class ModelAdapters:
             return "哈喽，我在呢！你们要聊点什么轻松的都可以叫我。"
 
         sys_text = messages[0]["content"] if messages else ""
-        active_budget = ModelAdapters._extract_active_budget(messages)
+        budget_question = "预算" in last_user and is_question_text(last_user)
+        active_budget = ModelAdapters._extract_active_budget(
+            messages, active_facts_only=budget_question and bool(topic_query_slots(last_user))
+        )
         if "视觉模型只看到了客观外观" in last_user:
+            if "离线演示没有识别" in last_user:
+                return "我现在用的是离线演示，接入视觉模型后才能辨认你拿的东西。"
             budget_hint = f"正好贴合你最新的 {active_budget} 元预算。" if active_budget else ""
             if "猫" in last_user or "杯" in last_user:
                 roommate_hint = "送给喜欢猫的室友很合适。" if ("室友" in sys_text or "猫" in sys_text) else "造型看着挺顺眼的。"
                 return f"我凑近看清你手里的猫猫杯啦，浅色陶瓷配小猫图案挺可爱的。{budget_hint}{roommate_hint}"
-            return f"我凑近看了看你手里的物品，挺有质感的。{budget_hint}"
+            return "我看到你举起来的物品了，你想聊聊它的哪一点？"
         if "刚才旁人短暂来过" in sys_text:
             if active_budget:
                 return f"人走啦，那我们接着刚才的话题继续聊吧！按你最新的 {active_budget} 元预算，我们接着往下看？"
             return "人走啦，那我们接着刚才被打断的话题继续聊吧，你想先从哪部分接着说？"
+        if budget_question:
+            return f"你之前说的预算是 {active_budget} 元。" if active_budget else "这项预算我还没记下来。"
         if "杯" in last_user or "礼物" in last_user or "猫" in last_user:
             return (
                 "好呀，我记住你说的需求了。待会儿你把杯子举到镜头旁边，我凑近帮你看看花纹细节。"
