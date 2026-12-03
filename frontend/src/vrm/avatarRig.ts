@@ -1,10 +1,11 @@
 import * as THREE from "three";
+import { mouthWeights, type MouthFrame } from "../audio/lipSyncEngine.ts";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { VRMExpressionMorphTargetBind, VRMLoaderPlugin, VRMUtils, type VRM, type VRMHumanBoneName } from "@pixiv/three-vrm";
 import { VRMLookAtQuaternionProxy } from "@pixiv/three-vrm-animation";
-import { loadMmdPhysics } from "./mmdPhysics.ts";
+import type { MmdPhysicsProfile, PhysicsStats } from "./pmxPhysicsProfile.ts";
 
-export interface AvatarSource { format: "vrm" | "pmx"; url: string; name: string }
+export interface AvatarSource { format: "vrm" | "pmx"; url: string; name: string; profile?: MmdPhysicsProfile }
 
 const aliases = {
   leftShoulder: ["左肩"], rightShoulder: ["右肩"],
@@ -51,32 +52,48 @@ type ArmJoint = `${"left" | "right"}${"Shoulder" | "UpperArm" | "LowerArm"}`;
 type ArmRest = { bone: THREE.Object3D; rotation: THREE.Quaternion; axis: THREE.Vector3 };
 export interface AvatarRig {
   vrm?: VRM;
+  readonly physicsStats?: PhysicsStats;
   root: THREE.Object3D;
   bones: Bones;
   rest?: Partial<Record<ArmJoint, ArmRest>>;
-  express(mouth: number, blink: number, happy: number): void;
+  express(mouth: number | MouthFrame, blink: number, happy: number): void;
   update(delta: number): void;
   resetPhysics?(): void;
   dispose(): void;
 }
 
-async function mmdRig(mesh: THREE.SkinnedMesh): Promise<AvatarRig> {
-  let physics = await loadMmdPhysics(mesh);
+async function mmdRig(mesh: THREE.SkinnedMesh, profile: MmdPhysicsProfile = "portrait"): Promise<AvatarRig> {
+  const { loadMmdPhysics } = await import("./mmdPhysics.ts");
+  let physics: Awaited<ReturnType<typeof loadMmdPhysics>> | undefined = await loadMmdPhysics(mesh, profile);
   const morphs = new Map(Object.entries(mesh.morphTargetDictionary ?? {}).map(([name, index]) => [normalize(name), index]));
   const mouthIndex = morphs.get("あ") ?? morphs.get("a") ?? morphs.get("啊");
+  let usingVowels = false;
   const blinkIndex = morphs.get("まばたき") ?? morphs.get("眨眼") ?? morphs.get("blink");
   const happyIndex = morphs.get("口角上げ") ?? morphs.get("にこり");
   return {
-    root: mesh, bones: getMmdBones(mesh),
+    root: mesh, bones: getMmdBones(mesh), physicsStats: physics.stats,
     express(mouth, blink, happy) {
-      if (mouthIndex !== undefined) mesh.morphTargetInfluences![mouthIndex] = THREE.MathUtils.clamp(mouth, 0, 1);
+      if (typeof mouth === "number") {
+        if (usingVowels) for (const key of ["い", "う", "え", "お"]) {
+          const index = morphs.get(key);
+          if (index !== undefined) mesh.morphTargetInfluences![index] = 0;
+        }
+        if (mouthIndex !== undefined) mesh.morphTargetInfluences![mouthIndex] = THREE.MathUtils.clamp(mouth, 0, 1);
+      } else {
+        for (const [key, weight] of Object.entries(mouthWeights(mouth, "pmx"))) {
+          const index = key === "あ" ? mouthIndex : morphs.get(key);
+          if (index !== undefined) mesh.morphTargetInfluences![index] = weight;
+        }
+      }
+      usingVowels = typeof mouth !== "number";
       if (blinkIndex !== undefined) mesh.morphTargetInfluences![blinkIndex] = THREE.MathUtils.clamp(blink, 0, 1);
       if (happyIndex !== undefined) mesh.morphTargetInfluences![happyIndex] = THREE.MathUtils.clamp(happy, 0, 1);
     },
     update(delta) { physics?.update(delta); },
     resetPhysics() { physics?.reset(); },
     dispose() {
-      physics?.dispose();
+      if (!physics) return;
+      physics.dispose();
       physics = undefined;
       VRMUtils.deepDispose(mesh);
     },
@@ -91,7 +108,7 @@ export async function loadAvatar(source: AvatarSource, lookTarget: THREE.Object3
     ]);
     const manager = new THREE.LoadingManager();
     manager.addHandler(/\.tga$/i, new TGALoader(manager));
-    return mmdRig(await new MMDLoader(manager).loadAsync(source.url));
+    return mmdRig(await new MMDLoader(manager).loadAsync(source.url), source.profile);
   }
   const loader = new GLTFLoader().register(parser => new VRMLoaderPlugin(parser));
   const gltf = await loader.loadAsync(source.url);
@@ -115,14 +132,21 @@ export async function loadAvatar(source: AvatarSource, lookTarget: THREE.Object3
     vrm.scene.add(proxy);
   }
   const expressions = vrm.expressionManager;
+  let usingVowels = false;
   const smile = expressions?.getExpression("happy");
   const smileShapes = smile?.isBinary ? smile.binds.filter(bind => bind instanceof VRMExpressionMorphTargetBind) : [];
   return {
     vrm, root: vrm.scene, bones,
     dispose() { VRMUtils.deepDispose(vrm.scene); },
     express(mouth, blink, happy) {
-      expressions?.setValue("aa", mouth);
-      expressions?.setValue("ih", mouth * 0.25);
+      if (typeof mouth === "number") {
+        expressions?.setValue("aa", mouth);
+        expressions?.setValue("ih", mouth * 0.25);
+        if (usingVowels) for (const key of ["ou", "ee", "oh"]) expressions?.setValue(key, 0);
+      } else {
+        for (const [key, weight] of Object.entries(mouthWeights(mouth, "vrm"))) expressions?.setValue(key, weight);
+      }
+      usingVowels = typeof mouth !== "number";
       expressions?.setValue("blink", blink);
       expressions?.setValue("happy", happy);
     },
@@ -189,10 +213,12 @@ function measurePortrait(rig: AvatarRig) {
   return { head, height, crownY: box.max.y };
 }
 
+export const portraitBottomY = (headY: number, height: number) => headY - height * 0.49;
+
 export function framePortrait(rig: AvatarRig, camera: THREE.PerspectiveCamera, portrait = measurePortrait(rig)) {
   const { head, height, crownY } = portrait;
   const top = crownY + height * 0.07;
-  const bottom = head.y - height * 0.49;
+  const bottom = portraitBottomY(head.y, height);
   const centerY = (top + bottom) / 2;
   const halfHeight = Math.max((top - bottom) / 2, height * 0.30 / camera.aspect);
   const distance = halfHeight / Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));

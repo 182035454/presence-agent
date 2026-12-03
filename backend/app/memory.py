@@ -6,6 +6,10 @@ from pathlib import Path
 import re
 import sqlite3
 import time
+from uuid import uuid4
+
+from .facts import extract_private_fact_ops, filter_recalled_claims
+from .legacy_facts import FACT_VERSION, PRIVATE, Origin, migrate_private_rows
 
 
 ENTITY_ALIASES: dict[str, list[str]] = {
@@ -122,6 +126,14 @@ class DomainMemoryStore:
                     UNIQUE(source_type, event_id, fact_key)
                 );
 
+                CREATE TABLE IF NOT EXISTS slot_events (
+                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                    source_type TEXT NOT NULL, slot_key TEXT NOT NULL,
+                    action TEXT NOT NULL CHECK(action IN ('add','revoke')),
+                    event_id TEXT NOT NULL, fact_id INTEGER, created_at REAL NOT NULL,
+                    origin_seq INTEGER, origin_id INTEGER, origin_op INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS slot_events_source_slot ON slot_events(source_type,slot_key,seq);
                 CREATE TABLE IF NOT EXISTS summaries (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     summary_text TEXT NOT NULL,
@@ -145,11 +157,19 @@ class DomainMemoryStore:
                 );
                 """
             )
+            self._conn.execute("BEGIN IMMEDIATE")
             cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(memories)").fetchall()}
             if "slot_key" not in cols:
                 self._conn.execute("ALTER TABLE memories ADD COLUMN slot_key TEXT NOT NULL DEFAULT ''")
             if "status" not in cols:
                 self._conn.execute("ALTER TABLE memories ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
+
+            if "event_seq" not in cols:
+                self._conn.execute("ALTER TABLE memories ADD COLUMN event_seq INTEGER REFERENCES slot_events(seq)")
+            if "extractor_version" not in cols:
+                self._conn.execute("ALTER TABLE memories ADD COLUMN extractor_version INTEGER NOT NULL DEFAULT 0")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS facts_source_version ON memories(source_type,extractor_version,id)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS facts_source_slot ON memories(source_type,slot_key,status)")
 
             # Standalone FTS5 index storing pre-tokenized CJK 2-grams + English words
             self._conn.execute(
@@ -165,289 +185,150 @@ class DomainMemoryStore:
             self._ensure_fts_synced()
 
     def _ensure_fts_synced(self) -> None:
-        active_count = self._conn.execute(
-            "SELECT COUNT(*) AS c FROM memories WHERE status = 'active'"
-        ).fetchone()["c"]
-        fts_count = self._conn.execute("SELECT COUNT(*) AS c FROM memories_fts_v2").fetchone()["c"]
-        if active_count == fts_count:
-            return
-        self._conn.execute("DELETE FROM memories_fts_v2")
-        rows = self._conn.execute(
-            "SELECT id, fact_key, content FROM memories WHERE status = 'active'"
-        ).fetchall()
-        for r in rows:
-            tok_str = " ".join(tokenize_text(f"{r['content']} {r['fact_key']}", expand_aliases=True))
-            self._conn.execute(
-                "INSERT INTO memories_fts_v2(fact_id, tokens, fact_key) VALUES (?, ?, ?)",
-                (r["id"], tok_str, r["fact_key"]),
-            )
+        # fact_id is an UNINDEXED FTS5 column. Cardinality alone cannot detect stale or duplicate IDs.
+        mismatch = self._conn.execute("""
+            SELECT EXISTS(SELECT id FROM memories WHERE status='active'
+                          EXCEPT SELECT fact_id FROM memories_fts_v2)
+                OR EXISTS(SELECT fact_id FROM memories_fts_v2
+                          EXCEPT SELECT id FROM memories WHERE status='active')
+                OR EXISTS(SELECT 1 FROM memories_fts_v2 GROUP BY fact_id HAVING COUNT(*) > 1)
+        """).fetchone()[0]
+        if mismatch:
+            self._conn.execute("DELETE FROM memories_fts_v2")
+            for r in self._conn.execute("SELECT id,content,fact_key FROM memories WHERE status='active'"):
+                self._index_fact(r["id"], r["content"], r["fact_key"])
 
-    def _add_fact_in_tx(
-        self,
-        fact_key: str,
-        content: str,
-        source_type: str,
-        event_id: str,
-        slot_key: str = "",
-        legacy_match_terms: tuple[str, ...] = (),
-        created_at: float | None = None,
-        source_order_id: int | None = None,
-        row_origin_map: dict[int, int] | None = None,
-    ) -> int | None:
-        now = time.time() if created_at is None else created_at
-        clean_content = content.strip()
-        if not clean_content:
+    def _index_fact(self, row_id: int, content: str, fact_key: str) -> None:
+        tokens = " ".join(tokenize_text(f"{content} {fact_key}", expand_aliases=True))
+        self._conn.execute("INSERT INTO memories_fts_v2(fact_id,tokens,fact_key) VALUES (?,?,?)",
+                           (row_id, tokens, fact_key))
+
+    def _event(self, source: str, slot: str, action: str, event_id: str, fact_id: int | None,
+               created_at: float, origin: Origin | None = None) -> int:
+        seq = self._conn.execute("""
+            INSERT INTO slot_events(source_type,slot_key,action,event_id,fact_id,created_at,
+                                    origin_seq,origin_id,origin_op) VALUES (?,?,?,?,?,?,?,?,?)
+        """, (source, slot, action, event_id, fact_id, created_at,
+              *(origin if origin is not None else (None, None, None)))).lastrowid
+        return int(seq)
+
+    def _retire_slot(self, source: str, slot: str, except_id: int = -1) -> int:
+        where = "source_type=? AND slot_key=? AND status='active' AND id<>?"
+        args = (source, slot, except_id)
+        self._conn.execute(f"DELETE FROM memories_fts_v2 WHERE fact_id IN (SELECT id FROM memories WHERE {where})",
+                           args)
+        return self._conn.execute(f"UPDATE memories SET status='superseded' WHERE {where}", args).rowcount
+
+    def _add_fact_in_tx(self, fact_key: str, content: str, source: str, event_id: str, slot: str,
+                        created_at: float, version: int, origin: Origin | None = None) -> int | None:
+        content = content.strip()
+        if not content:
             return None
-        tok_str = " ".join(tokenize_text(f"{clean_content} {fact_key}", expand_aliases=True))
-
-        cur = self._conn.execute(
-            """
-            INSERT OR IGNORE INTO memories(
-                fact_key, content, source_type, event_id, created_at, slot_key, status
-            )
-            VALUES (?, ?, ?, ?, ?, ?, 'active')
-            """,
-            (fact_key, clean_content, source_type, event_id, now, slot_key),
-        )
-        if cur.rowcount == 0:
+        cur = self._conn.execute("""
+            INSERT INTO memories(fact_key,content,source_type,event_id,created_at,slot_key,extractor_version)
+            VALUES(?,?,?,?,?,?,?) ON CONFLICT(source_type,event_id,fact_key) DO NOTHING
+        """, (fact_key, content, source, event_id, created_at, slot, version))
+        if not cur.rowcount:
             return None
         row_id = int(cur.lastrowid)
-        if row_origin_map is not None and source_order_id is not None:
-            row_origin_map[row_id] = source_order_id
-
-        old_ids: list[int] = []
-        if slot_key:
-            for r in self._conn.execute(
-                "SELECT id FROM memories WHERE slot_key = ? AND status = 'active' AND id != ?",
-                (slot_key, row_id),
-            ).fetchall():
-                cand_id = int(r["id"])
-                if source_order_id is not None and row_origin_map is not None:
-                    cand_origin = row_origin_map.get(cand_id, cand_id)
-                    if cand_origin > source_order_id:
-                        continue
-                old_ids.append(cand_id)
-            if legacy_match_terms:
-                legacy_rows = self._conn.execute(
-                    "SELECT id, content, fact_key FROM memories WHERE slot_key = '' AND status = 'active' AND id != ?",
-                    (row_id,),
-                ).fetchall()
-                for lr in legacy_rows:
-                    hay = f"{lr['content']} {lr['fact_key']}"
-                    if any(term in hay for term in legacy_match_terms):
-                        old_ids.append(int(lr["id"]))
-
-        old_ids = list(dict.fromkeys(old_ids))
-        if old_ids:
-            placeholders = ",".join("?" for _ in old_ids)
-            self._conn.execute(
-                f"UPDATE memories SET status = 'superseded' WHERE id IN ({placeholders})",
-                old_ids,
-            )
-            self._conn.execute(
-                f"DELETE FROM memories_fts_v2 WHERE fact_id IN ({placeholders})",
-                old_ids,
-            )
-
-        self._conn.execute(
-            "INSERT INTO memories_fts_v2(fact_id, tokens, fact_key) VALUES (?, ?, ?)",
-            (row_id, tok_str, fact_key),
-        )
+        if slot:
+            self._retire_slot(source, slot, except_id=row_id)
+        seq = self._event(source, slot, "add", event_id, row_id, created_at, origin)
+        self._conn.execute("UPDATE memories SET event_seq=? WHERE source_type=? AND id=?", (seq, source, row_id))
+        self._index_fact(row_id, content, fact_key)
         return row_id
 
-    def _supersede_slot_in_tx(
-        self,
-        slot_key: str,
-        legacy_match_terms: tuple[str, ...] = (),
-        *,
-        source_order_id: int | None = None,
-        row_origin_map: dict[int, int] | None = None,
-    ) -> int:
-        if not slot_key:
-            return 0
-        old_ids: list[int] = []
-        for r in self._conn.execute(
-            "SELECT id FROM memories WHERE slot_key = ? AND status = 'active'",
-            (slot_key,),
-        ).fetchall():
-            cand_id = int(r["id"])
-            if source_order_id is not None and row_origin_map is not None:
-                cand_origin = row_origin_map.get(cand_id, cand_id)
-                if cand_origin > source_order_id:
-                    continue
-            old_ids.append(cand_id)
-        if legacy_match_terms:
-            for lr in self._conn.execute(
-                "SELECT id, content, fact_key FROM memories WHERE slot_key IN ('', 'pref:allergy', 'pref:user_like', 'pref:roommate_like') AND status = 'active'"
-            ).fetchall():
-                hay = f"{lr['content']} {lr['fact_key']}"
-                if any(term in hay for term in legacy_match_terms):
-                    old_ids.append(int(lr["id"]))
-        old_ids = list(dict.fromkeys(old_ids))
-        if not old_ids:
-            return 0
-        placeholders = ",".join("?" for _ in old_ids)
-        self._conn.execute(
-            f"UPDATE memories SET status = 'superseded' WHERE id IN ({placeholders})",
-            old_ids,
-        )
-        self._conn.execute(
-            f"DELETE FROM memories_fts_v2 WHERE fact_id IN ({placeholders})",
-            old_ids,
-        )
-        return len(old_ids)
+    def _supersede_slot_in_tx(self, source: str, slot: str, event_id: str, created_at: float,
+                              origin: Origin | None = None) -> int:
+        if not slot:
+            raise ValueError("A revocation requires a named slot")
+        self._event(source, slot, "revoke", event_id, None, created_at, origin)
+        return self._retire_slot(source, slot)
 
-    def add_fact(
-        self,
-        fact_key: str,
-        content: str,
-        source_type: str,
-        event_id: str,
-        slot_key: str = "",
-        legacy_match_terms: tuple[str, ...] = (),
-    ) -> bool:
-        """Atomically insert an active fact; supersede older active facts in the same slot (and matching legacy empty-slot rows)."""
+    def add_fact(self, fact_key: str, content: str, source_type: str, event_id: str,
+                 slot_key: str = "", legacy_match_terms: tuple[str, ...] = ()) -> bool:
+        """Raw imports have a known arrival sequence but have not passed the private extractor."""
         with self._conn:
-            return (
-                self._add_fact_in_tx(
-                    fact_key=fact_key,
-                    content=content,
-                    source_type=source_type,
-                    event_id=event_id,
-                    slot_key=slot_key,
-                    legacy_match_terms=legacy_match_terms,
-                )
-                is not None
-            )
+            self._conn.execute("BEGIN IMMEDIATE")
+            return self._add_fact_in_tx(fact_key, content, source_type, event_id, slot_key, time.time(),
+                                        0 if source_type == PRIVATE else FACT_VERSION) is not None
 
-    def supersede_slot(self, slot_key: str, legacy_match_terms: tuple[str, ...] = ()) -> int:
-        """Mark active facts in slot_key (and optional legacy empty/single-slot matches) as superseded."""
+    def supersede_slot(self, slot_key: str, legacy_match_terms: tuple[str, ...] = (), *,
+                       source_type: str = PRIVATE, event_id: str | None = None) -> int:
+        # Normalize old private rows first. Substring matching used to retire unrelated clauses.
         with self._conn:
-            return self._supersede_slot_in_tx(slot_key, legacy_match_terms=legacy_match_terms)
+            self._conn.execute("BEGIN IMMEDIATE")
+            if source_type == PRIVATE:
+                self._normalize_new_imports()
+            return self._supersede_slot_in_tx(source_type, slot_key, event_id or uuid4().hex, time.time())
+
+    def _normalize_new_imports(self) -> None:
+        if self._conn.execute(
+            "SELECT 1 FROM memories WHERE source_type=? AND extractor_version<? LIMIT 1",
+            (PRIVATE, FACT_VERSION),
+        ).fetchone():
+            self._migrate_in_tx(extract_private_fact_ops)
+
+    def apply_fact_ops(self, ops: list[tuple], event_id: str, *, source_type: str = PRIVATE,
+                       user_turn: tuple[int, str] | None = None) -> int | None:
+        """Commit the domain input and all its ordered fact operations together."""
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            if source_type == PRIVATE:
+                self._normalize_new_imports()
+            now = time.time()
+            turn_row = None
+            if user_turn is not None:
+                turn_id, text = user_turn
+                turn_row = int(self._conn.execute("""
+                    INSERT INTO turns(role,text,turn_id,status,created_at) VALUES ('user',?,?,'user_input',?)
+                """, (text, turn_id, now)).lastrowid)
+            for op in ops:
+                if op[0] == "supersede":
+                    self._supersede_slot_in_tx(source_type, op[1], event_id, now)
+                elif op[0] == "add":
+                    self._add_fact_in_tx(op[1], op[2], source_type, event_id, op[3], now, FACT_VERSION)
+                else:
+                    raise ValueError("Unknown fact operation")
+            return turn_row
 
     def migrate_legacy_facts(self, extractor) -> int:
-        """Atomically and idempotently split legacy empty-slot / legacy compound-slot facts in true source-ID order.
-
-        Guarantees:
-        - Newer source records (higher original row ID) ALWAYS beat older migrated facts for the same slot.
-        - Legacy compound rows stored in '', 'pref:allergy', 'pref:user_like', 'pref:roommate_like',
-          'pref:budget', or 'pref:gift' are cleanly split while clean modern single-fact rows are left untouched.
-        - Never resurrects facts whose slot was already acted upon/superseded by a newer source row.
-        - Rolls back completely on any failure and never duplicates rows across repeated restarts.
-        """
-        last_migrated_id = int(self.get_meta("legacy_facts_migrated_max_id") or "0")
-        pre_mig_max_id = int(
-            self._conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM memories").fetchone()["m"]
-        )
-        if pre_mig_max_id <= last_migrated_id:
-            return 0
-
-        candidates = self._conn.execute(
-            """
-            SELECT id, fact_key, content, source_type, event_id, created_at, slot_key
-            FROM memories
-            WHERE id > ?
-              AND id <= ?
-              AND status = 'active'
-              AND source_type = 'private_chat'
-              AND slot_key IN ('', 'pref:allergy', 'pref:user_like', 'pref:roommate_like', 'pref:budget', 'pref:gift')
-            ORDER BY id ASC
-            """,
-            (last_migrated_id, pre_mig_max_id),
-        ).fetchall()
-        if not candidates:
-            return 0
-
-        # Track true source-record order for all pre-existing rows (both active and superseded)
-        slot_max_pre_id: dict[str, int] = {}
-        row_origin_map: dict[int, int] = {}
-        for existing in self._conn.execute(
-            "SELECT id, slot_key FROM memories WHERE id <= ?",
-            (pre_mig_max_id,),
-        ).fetchall():
-            eid = int(existing["id"])
-            row_origin_map[eid] = eid
-            sk = str(existing["slot_key"] or "")
-            if sk and eid > slot_max_pre_id.get(sk, 0):
-                slot_max_pre_id[sk] = eid
-
-        obsolete_slots = {"", "pref:allergy", "pref:user_like", "pref:roommate_like"}
-        migrated = 0
-
         with self._conn:
-            for row in candidates:
-                row_id = int(row["id"])
-                row_slot = str(row["slot_key"] or "")
-                mig_event_id = f"mig-{row['event_id']}-{row_id}"
-                ops, has_structured = extractor(
-                    str(row["content"]), mig_event_id, preserve_unmatched=True
-                )
-                if not has_structured or not ops:
-                    continue
+            self._conn.execute("BEGIN IMMEDIATE")
+            return self._migrate_in_tx(extractor)
 
-                # Skip clean modern single-fact rows (e.g. clean pref:budget="预算改成150元") to avoid churn
-                if row_slot not in obsolete_slots:
-                    if len(ops) == 1 and ops[0][0] == "add" and ops[0][3] == row_slot:
-                        continue
-                else:
-                    # Also skip obsolete fallback row if extractor produces identical single slot+content
-                    if (
-                        len(ops) == 1
-                        and ops[0][0] == "add"
-                        and ops[0][3] == row_slot
-                        and ops[0][2].strip() == str(row["content"]).strip()
-                    ):
-                        continue
-
-                # Supersede original legacy row and apply extracted atomic ops in true source-ID order
-                self._conn.execute(
-                    "UPDATE memories SET status = 'superseded' WHERE id = ?",
-                    (row_id,),
-                )
-                self._conn.execute(
-                    "DELETE FROM memories_fts_v2 WHERE fact_id = ?",
-                    (row_id,),
-                )
-                created_at = float(row["created_at"])
-                for op in ops:
-                    if op[0] == "supersede":
-                        _, s_key, _leg_terms = op
-                        self._supersede_slot_in_tx(
-                            s_key,
-                            legacy_match_terms=(),
-                            source_order_id=row_id,
-                            row_origin_map=row_origin_map,
-                        )
-                    elif op[0] == "add":
-                        _, f_key, f_content, s_key, _leg_terms = op
-                        # If a newer pre-existing source row (active OR superseded) already touched this slot,
-                        # NEVER overwrite the newer value or resurrect an already-revoked fact!
-                        if s_key and slot_max_pre_id.get(s_key, 0) > row_id:
-                            continue
-                        self._add_fact_in_tx(
-                            fact_key=f_key,
-                            content=f_content,
-                            source_type="private_chat",
-                            event_id=mig_event_id,
-                            slot_key=s_key,
-                            legacy_match_terms=(),
-                            created_at=created_at,
-                            source_order_id=row_id,
-                            row_origin_map=row_origin_map,
-                        )
-                migrated += 1
-
-            post_mig_max_id = int(
-                self._conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM memories").fetchone()["m"]
-            )
-            self._conn.execute(
-                """
-                INSERT INTO meta(key, value, updated_at) VALUES ('legacy_facts_migrated_max_id', ?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-                """,
-                (str(max(pre_mig_max_id, post_mig_max_id)), time.time()),
-            )
+    def _migrate_in_tx(self, extractor) -> int:
+        version_key = "legacy_facts_migration_version"
+        installed = int(self.get_meta(version_key) or "0")
+        if installed > FACT_VERSION:
+            raise ValueError("Private facts were migrated by a newer application")
+        # Versioned rows are indexed. The old max-id marker cannot prove which extractor visited a row.
+        migrated = migrate_private_rows(self, extractor)
+        self._ensure_fts_synced()
+        high = self._conn.execute("SELECT coalesce(max(id),0) FROM memories WHERE source_type=?", (PRIVATE,)).fetchone()[0]
+        for key, value in (("legacy_facts_migrated_max_id", high), (version_key, FACT_VERSION)):
+            if self.get_meta(key) != str(value):
+                self._conn.execute("""
+                    INSERT INTO meta(key,value,updated_at) VALUES(?,?,?)
+                    ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
+                """, (key, str(value), time.time()))
         return migrated
+
+
+    def private_recall_text(self, text: str) -> str:
+        if not text:
+            return text
+        inactive = {r[0] for r in self._conn.execute("""
+            SELECT slot_key FROM memories WHERE source_type=? AND status!='active'
+            UNION SELECT slot_key FROM slot_events WHERE source_type=? AND action='revoke'
+            EXCEPT SELECT slot_key FROM memories WHERE source_type=? AND status='active'
+        """, (PRIVATE, PRIVATE, PRIVATE))}
+        budget = self._conn.execute(
+            "SELECT content FROM memories WHERE source_type=? AND slot_key='pref:budget' AND status='active' LIMIT 1",
+            (PRIVATE,),
+        ).fetchone()
+        current_budget = budget[0] if budget else ("" if "pref:budget" in inactive else None)
+        return filter_recalled_claims(text, inactive, current_budget)
 
     def search(
         self,

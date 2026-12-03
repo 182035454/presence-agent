@@ -4,14 +4,18 @@ import asyncio
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 import hmac
+import json
+import logging
+from time import perf_counter
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from .config import settings
+from .provider_probe import probe_providers
 from .memory import DomainMemoryStore
-from .providers import ModelAdapters, SAMPLE_RATE, text_sentences
+from .providers import ModelAdapters, SAMPLE_RATE, turn_timing
 from .state import PresenceSession, sanitize_event_record
 
 app = FastAPI(title="Presence Agent Backend")
@@ -100,10 +104,14 @@ async def _broadcast_mode_state(snap: dict[str, object], fallback_ws: WebSocket 
             pass
 
 
-def _cancel_all_inflight_tasks() -> None:
+def _cancel_reply_tasks() -> None:
     for task in list(_active_reply_tasks):
         task.cancel()
     _active_reply_tasks.clear()
+
+
+def _cancel_all_inflight_tasks() -> None:
+    _cancel_reply_tasks()
     for task in list(_active_vision_tasks.values()):
         task.cancel()
     _active_vision_tasks.clear()
@@ -117,6 +125,13 @@ async def health() -> dict[str, object]:
         "mode_epoch": session.mode_epoch,
         **settings.endpoint_summary(),
     }
+
+
+@app.get("/api/health/providers")
+async def provider_health(request: Request) -> dict[str, object]:
+    if not _is_loopback_client(request):
+        raise HTTPException(status_code=403, detail="Localhost access required")
+    return await probe_providers(settings)
 
 
 @app.get("/api/inspect")
@@ -192,6 +207,59 @@ async def _voice_chunks_with_rate(
             yield chunk
 
 
+_TIMING_FIELDS = frozenset({
+    "llm_first_token_ms", "first_phrase_ms", "tts_request_ms", "tts_first_pcm_ms", "first_ws_chunk_ms",
+})
+
+
+async def _prefetch_phrases(sentences, current, mark):
+    """One current phrase and one lookahead. Each lookahead reads only its first PCM block."""
+    opened = set()
+    pending = None
+
+    async def next_phrase(prime):
+        if not current():
+            return None
+        sentence = await anext(sentences, None)
+        if sentence is None or not current():
+            return None
+        mark("first_phrase_ms")
+        audio = _voice_chunks_with_rate(sentence)
+        opened.add(audio)
+        first_block = None
+        if prime:
+            first_block = await anext(audio, None)
+            if first_block is None:
+                raise RuntimeError("TTS returned no PCM")
+        return sentence, first_block, audio
+
+    async def chunks(first_block, audio):
+        if first_block is not None:
+            yield first_block
+        async for chunk in audio:
+            yield chunk
+
+    async with aclosing(sentences):
+        try:
+            # Start SSE in the turn task immediately. Only the lookahead needs a worker.
+            item = await next_phrase(False) if current() else None
+            while item is not None and current():
+                sentence, first_block, audio = item
+                pending = asyncio.create_task(next_phrase(True))
+                async with aclosing(chunks(first_block, audio)) as stream:
+                    yield sentence, stream
+                await audio.aclose()
+                opened.remove(audio)
+                item = await pending
+                pending = None
+        finally:
+            if pending is not None:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+            for audio in opened:
+                await audio.aclose()
+
+
 async def _stream_turn_reply(
     ws: WebSocket,
     turn_id: int,
@@ -199,6 +267,8 @@ async def _stream_turn_reply(
     sentences: AsyncIterator[str],
     mode: str,
     obs_id: str | None = None,
+    *,
+    started_at: float | None = None,
 ) -> None:
     def current() -> bool:
         return (
@@ -207,19 +277,28 @@ async def _stream_turn_reply(
             and (obs_id is None or session.can_accept_observation(obs_id, epoch))
         )
 
+    started = perf_counter() if started_at is None else started_at
+    timings = {}
+
+    def mark(name):
+        if name in _TIMING_FIELDS and name not in timings:
+            timings[name] = round((perf_counter() - started) * 1000, 3)
+
+    timing_token = turn_timing.set(mark)
     try:
-        async with aclosing(sentences):
+        async with aclosing(_prefetch_phrases(sentences, current, mark)) as phrases:
             segment_id = 0
-            async for sentence in sentences:
+            async for sentence, stream in phrases:
                 if not current():
                     return
                 total_samples = 0
                 begun = False
                 tag: dict[str, object] = {}
-                async with aclosing(_voice_chunks_with_rate(sentence)) as audio:
+                async with aclosing(stream) as audio:
                     async for offset, pcm_b64, total_samples, sample_rate in audio:
                         if not current():
                             return
+                        mark("tts_first_pcm_ms")
                         if not begun:
                             begun = True
                             if not session.register_segments(turn_id, epoch, [sentence], stream_complete=False):
@@ -236,6 +315,8 @@ async def _stream_turn_reply(
                             await ws.send_json(
                                 {"type": "segment.begin", **tag, "text": sentence, "sample_rate": sample_rate}
                             )
+                        if not current():
+                            return
                         await ws.send_json(
                             {
                                 "type": "audio.chunk",
@@ -245,6 +326,7 @@ async def _stream_turn_reply(
                                 "sample_rate": sample_rate,
                             }
                         )
+                        mark("first_ws_chunk_ms")
                 if not total_samples:
                     raise RuntimeError("TTS returned no PCM")
                 if current():
@@ -257,7 +339,7 @@ async def _stream_turn_reply(
     except Exception as exc:
         # Never log raw exception message strings (may echo private prompt snippets)
         session.log_event("provider.failed", error=type(exc).__name__)
-        if session.mode == mode and session.mode_epoch == epoch:
+        if current():
             try:
                 await ws.send_json(
                     {
@@ -270,6 +352,12 @@ async def _stream_turn_reply(
                 )
             except Exception:
                 pass
+    finally:
+        turn_timing.reset(timing_token)
+        # Explicit numeric-only allowlist, separate from the session event schema.
+        logging.getLogger("uvicorn.error.presence.timing").info(
+            "turn.timing epoch=%d turn=%d %s", epoch, turn_id, json.dumps(timings)
+        )
 
 
 async def _inspect_frame(
@@ -343,6 +431,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     try:
         while True:
             msg = await ws.receive_json()
+            received_at = perf_counter()
             if not isinstance(msg, dict):
                 continue
             msg_type = msg.get("type")
@@ -411,6 +500,21 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 snap = session.resume_private(epoch)
                 await _broadcast_mode_state(snap, fallback_ws=ws)
 
+            elif msg_type == "turn.interrupt":
+                if not _is_controller_conn(conn_id):
+                    await ws.send_json({"type": "control.denied", "action": msg_type, "mode_epoch": session.mode_epoch})
+                    continue
+                interrupted = _safe_int(msg.get("turn_id"), 0)
+                if not session.is_active_turn(interrupted, epoch):
+                    continue
+                # Retire the old tag before yielding. start_reply_turn clears only pending
+                # segments; the acknowledged prefix is already committed by playback.ack.
+                session.start_reply_turn()
+                _cancel_reply_tasks()
+                local_active_task = None
+                speaking_obs = None
+                await ws.send_json({"type": "turn.interrupted", "turn_id": interrupted, "mode_epoch": epoch})
+
             elif msg_type == "playback.ack":
                 if session.mode == "private" and not _is_controller_conn(conn_id):
                     continue
@@ -437,8 +541,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 turn_id = session.start_user_turn(text, epoch)
                 if turn_id is None:
                     continue
-                if local_active_task:
-                    local_active_task.cancel()
+                _cancel_reply_tasks()
                 for task in local_vision_tasks.values():
                     task.cancel()
                 local_vision_tasks.clear()
@@ -462,8 +565,9 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     error: str | None = None,
                     dm: str = turn_mode,
                     ep: int = turn_epoch,
+                    tid: int = turn_id,
                 ) -> None:
-                    if dm == "public" and session.mode == "public" and session.mode_epoch == ep:
+                    if dm == "public" and session.mode == "public" and session.is_active_turn(tid, ep):
                         session.record_public_http_request(
                             provider_mode=settings.provider_mode,
                             url=url,
@@ -492,6 +596,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                             on_http_request=_on_http,
                         ),
                         mode=turn_mode,
+                        started_at=received_at,
                     )
                 )
                 _track_reply_task(local_active_task)
@@ -560,7 +665,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     ),
                 )
                 local_active_task = asyncio.create_task(
-                    _stream_turn_reply(ws, turn_id, epoch, sentences_iter, "private", obs_id)
+                    _stream_turn_reply(ws, turn_id, epoch, sentences_iter, "private", obs_id, started_at=received_at)
                 )
                 _track_reply_task(local_active_task)
     except WebSocketDisconnect:
@@ -574,7 +679,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
         for oid, task in list(local_vision_tasks.items()):
             _active_vision_tasks.pop(oid, None)
             tasks.append(task)
-        if local_active_task:
+        if local_active_task and local_active_task in _active_reply_tasks:
             _active_reply_tasks.discard(local_active_task)
             tasks.append(local_active_task)
         for task in tasks:

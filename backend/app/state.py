@@ -13,6 +13,7 @@ import time
 from typing import Literal
 from uuid import uuid4
 
+from .facts import extract_private_fact_ops, extract_public_fact_ops, is_question_text as is_question_text
 from .memory import DomainMemoryStore
 
 Mode = Literal["private", "public"]
@@ -61,59 +62,6 @@ SAFE_EVENT_FIELDS = frozenset(
 )
 _SAFE_ERROR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.:-]{0,63}$")
 
-_CLAUSE_SPLIT_RE = re.compile(r"(?<=[，,。！!？?；;\n])")
-_CLAUSE_TRIM_RE = re.compile(r"^[，,。！!；;\s]+|[，,。！!；;\s]+$")
-_QUESTION_END_RE = re.compile(r"[?？]\s*$")
-_QUESTION_WORD_RE = re.compile(
-    r"(多少|什么|哪[个里种些儿]|怎么|为何|为什么|几[个元块点次天]|是不是|有没有|能否|能不能|记得.*吗|吗[。！？!?]?$|呢[。！？!?]?$)"
-)
-_SPENDING_RE = re.compile(r"(花了|花掉|消费了?|付了|支付了|打车|车费|饭钱|结账|买单)")
-_BUDGET_SPAN_RE = re.compile(
-    r"(?:(?:我的|目前|现在|礼物|挑礼物|猫猫杯)?(?:预算|价位)[^，,。！!？?；;\n]{0,12}?(?:\d+|[一二两三四五六七八九十百千万]+)\s*(?:元|块|块钱)?(?:以内|左右|上下|吧)?)"
-    r"|(?:(?:预算|价位)\s*(?:降到|涨到|改[成到为]?|控制在|定在)\s*(?:\d+|[一二两三四五六七八九十百千万]+)\s*(?:元|块|块钱)?(?:以内|左右|上下|吧)?)"
-    r"|(?:\d+\s*(?:元|块|块钱)\s*(?:以内|左右|上下)(?:的)?(?:预算|价位))"
-)
-_BUDGET_VALUE_RE = re.compile(
-    r"(预算|价位).{0,12}(\d+|[一二两三四五六七八九十百千万]+)"
-    r"|(\d+|[一二两三四五六七八九十百千万]+)\s*(元|块|块钱|以内|左右|上下).{0,6}(预算|价位)"
-    r"|(预算|价位).{0,6}(降到|涨到|改[成到为]?|控制在|定在)\s*\d+"
-)
-_ALLERGY_NEGATE_BEFORE_RE = re.compile(
-    r"(?:已经不再|不再|已经不|其实不|并不|现在不|早就?不|没有|不)(?:对|吃|喝)?([\u4e00-\u9fffA-Za-z0-9、和与及]{1,20}?)(?:严重|轻微|有点)?(?:过敏|忌口)"
-)
-_ALLERGY_NEGATE_AFTER_RE = re.compile(
-    r"(?:对|吃|喝)?([\u4e00-\u9fffA-Za-z0-9、和与及]{1,20}?)(?:已经不再|不再|已经不|其实不|并不|现在不|并无|没[有]?|不)(?:严重|轻微|有点)?(?:过敏|忌口)"
-)
-_ALLERGY_ITEM_RE = re.compile(
-    r"(?:对|吃|喝)?([\u4e00-\u9fffA-Za-z0-9、和与及]{1,20}?)(?:严重|轻微|有点|非常|特别|也|还|都)?(?:过敏|忌口)"
-    r"|(?:不能吃|不吃|忌吃)([\u4e00-\u9fffA-Za-z0-9、和与及]{1,16})"
-)
-_ALLERGY_STOP_PREFIX = re.compile(
-    r"^(?:更正一下|纠正一下|改一下|其实|另外|顺便|还有|而且|对了|现在|已经|目前|我|自己|本人|也|还|都|对|吃|喝|关于)+"
-)
-_ALLERGY_BAD_CHARS = re.compile(r"[不没无非别吗呢？?]|了$")
-_ADDITIVE_RE = re.compile(r"(也喜欢|还喜欢|另外|顺便|除此之外|加上|补充)")
-_CORRECTION_RE = re.compile(r"(改[成到为]|换[成到为]|不再|其实不|不是.+而是|降到|涨到|取消|更正|纠正)")
-_ROOMMATE_PREF_RE = re.compile(r"(室友|舍友).{0,12}(喜欢|讨厌|爱吃|爱喝|爱|不喜欢|不再喜欢|偏爱|想要)")
-_PRONOUN_PREF_RE = re.compile(r"^(她|他|对方).{0,8}(喜欢|讨厌|爱吃|爱喝|爱|不喜欢|不再喜欢|偏爱|想要)")
-_USER_PREF_RE = re.compile(r"(我|自己).{0,8}(喜欢|爱喝|爱吃|讨厌|不喜欢|不再喜欢|偏爱)")
-_USER_UNLIKE_ITEM_RE = re.compile(
-    r"(?:我|自己|本人)?(?:已经不再|不再|已经不|其实不|现在不|早就?不|不)(?:怎么|太|再)?(?:喜欢|爱喝|爱吃|偏爱)(?:喝|吃|看|玩)?([\u4e00-\u9fffA-Za-z0-9、和与及]{1,16})"
-)
-_USER_LIKE_ITEM_RE = re.compile(
-    r"(?:我|自己|本人)(?:也|还|都|特别|非常|挺|蛮|比较|最)?(?:喜欢|爱喝|爱吃|偏爱)(?:喝|吃|看|玩)?([\u4e00-\u9fffA-Za-z0-9、和与及]{1,16})"
-)
-_ROOMMATE_UNLIKE_ITEM_RE = re.compile(
-    r"(?:室友|舍友|她|他|对方)[^，,。！!？?；;\n]{0,6}?(?:已经不再|不再|已经不|其实不|现在不|早就?不|不)(?:怎么|太|再)?(?:喜欢|爱喝|爱吃|偏爱)(?:喝|吃|看|玩)?([\u4e00-\u9fffA-Za-z0-9、和与及]{1,16})"
-)
-_ROOMMATE_LIKE_ITEM_RE = re.compile(
-    r"(?:室友|舍友|她|他|对方)[^，,。！!？?；;\n]{0,6}?(?:也|还|都|特别|非常|挺|蛮|比较|最)?(?:喜欢|爱喝|爱吃|偏爱)(?:喝|吃|看|玩)?([\u4e00-\u9fffA-Za-z0-9、和与及]{1,16})"
-)
-_PREF_ITEM_TRIM_RE = re.compile(r"(?:了|啦|呀|啊|吧|呢|的)+$")
-_GIFT_RE = re.compile(r"(生日|礼物|惊喜|送给|送她|送他|猫猫杯|挑个|挑生日)")
-_SCHEDULE_RE = re.compile(r"(明天|后天|下周|周末|月底|面试|考试|答辩|出差)")
-_GENERAL_FACT_RE = re.compile(r"(记住|别忘了|我叫|名字是|住在|习惯)")
-
 
 def sanitize_event_record(event: dict[str, object]) -> dict[str, object]:
     """Keep only whitelisted diagnostic metadata; never allow raw private text or exception messages."""
@@ -134,223 +82,6 @@ def sanitize_event_record(event: dict[str, object]) -> dict[str, object]:
 
 def _hash_control_token(raw_token: str) -> str:
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
-
-
-def _clean_pref_items(raw_segment: str) -> list[str]:
-    items: list[str] = []
-    for part in re.split(r"[、和与及]+", raw_segment.strip()):
-        item = _PREF_ITEM_TRIM_RE.sub("", part.strip()).strip()
-        if not item or _ALLERGY_BAD_CHARS.search(item):
-            continue
-        if item not in items:
-            items.append(item)
-    return items
-
-
-def _clean_allergen_items(raw_segment: str) -> list[str]:
-    cleaned = _ALLERGY_STOP_PREFIX.sub("", raw_segment.strip()).strip()
-    items: list[str] = []
-    for part in re.split(r"[、和与及]+", cleaned):
-        item = _ALLERGY_STOP_PREFIX.sub("", part.strip()).strip()
-        if not item or _ALLERGY_BAD_CHARS.search(item):
-            continue
-        if item not in items:
-            items.append(item)
-    return items
-
-
-def extract_private_fact_ops(
-    text: str, event_id: str, *, preserve_unmatched: bool = False
-) -> tuple[list[tuple], bool]:
-    """Pure clause-level extractor shared by live private turns and transactional legacy DB migration."""
-    clean = text.strip()
-    if not clean:
-        return [], False
-
-    clauses = [_CLAUSE_TRIM_RE.sub("", c) for c in _CLAUSE_SPLIT_RE.split(clean)]
-    clauses = [c for c in clauses if c]
-    if not clauses:
-        return [], False
-
-    mentions_roommate = bool(re.search(r"(室友|舍友)", clean))
-    ops: list[tuple] = []
-    has_structured = False
-
-    for idx, clause in enumerate(clauses):
-        if is_question_text(clause):
-            continue
-
-        matched_structured = False
-
-        # 1. Explicit allergy revocation ("我对花生不过敏了" / "不再对花生过敏")
-        working_allergy = clause
-        for neg_re in (_ALLERGY_NEGATE_AFTER_RE, _ALLERGY_NEGATE_BEFORE_RE):
-            for m in list(neg_re.finditer(working_allergy)):
-                for item in _clean_allergen_items(m.group(1)):
-                    ops.append(("supersede", f"pref:allergy:{item}", (item,)))
-                    matched_structured = True
-                    has_structured = True
-            working_allergy = neg_re.sub(" ", working_allergy)
-
-        # 2. Multi-valued positive allergies (each allergen gets an independent atomic slot)
-        for m in _ALLERGY_ITEM_RE.finditer(working_allergy):
-            raw_item = (m.group(1) or m.group(2) or "").strip()
-            for item in _clean_allergen_items(raw_item):
-                ops.append(
-                    (
-                        "add",
-                        f"pref:allergy:{item}:{event_id}:{idx}",
-                        f"用户对{item}过敏",
-                        f"pref:allergy:{item}",
-                        (),
-                    )
-                )
-                matched_structured = True
-                has_structured = True
-
-        # 3. Single-valued budget (explicit budget/price-cap only; never triggered by ordinary spending)
-        non_budget_clause = clause
-        is_ordinary_spending = bool(_SPENDING_RE.search(clause)) and not bool(re.search(r"(预算|价位)", clause))
-        if not is_ordinary_spending and _BUDGET_VALUE_RE.search(clause):
-            budget_matches = [m.group(0).strip() for m in _BUDGET_SPAN_RE.finditer(clause) if m.group(0).strip()]
-            budget_content = "，".join(budget_matches) if budget_matches else clause
-            ops.append(
-                (
-                    "add",
-                    f"pref:budget:{event_id}:{idx}",
-                    budget_content,
-                    "pref:budget",
-                    ("预算", "价位"),
-                )
-            )
-            non_budget_clause = _BUDGET_SPAN_RE.sub(" ", clause).strip(" ，,。！!；;的")
-            matched_structured = True
-            has_structured = True
-
-        if not non_budget_clause:
-            continue
-
-        is_additive = bool(_ADDITIVE_RE.search(non_budget_clause)) and not bool(
-            _CORRECTION_RE.search(non_budget_clause)
-        )
-        matched_roommate_or_gift = False
-
-        # 4. Roommate preference (target-specific slots)
-        if _ROOMMATE_PREF_RE.search(non_budget_clause) or (
-            mentions_roommate and _PRONOUN_PREF_RE.search(non_budget_clause)
-        ):
-            rm_working = non_budget_clause
-            rm_revoked = False
-            for m in list(_ROOMMATE_UNLIKE_ITEM_RE.finditer(rm_working)):
-                for item in _clean_pref_items(m.group(1)):
-                    ops.append(("supersede", f"pref:roommate_like:{item}", (item,)))
-                    rm_revoked = True
-            rm_working = _ROOMMATE_UNLIKE_ITEM_RE.sub(" ", rm_working).strip()
-
-            rm_added = False
-            for m in _ROOMMATE_LIKE_ITEM_RE.finditer(rm_working):
-                for item in _clean_pref_items(m.group(1)):
-                    ops.append(
-                        (
-                            "add",
-                            f"pref:roommate_like:{item}:{event_id}:{idx}",
-                            f"室友喜欢{item}",
-                            f"pref:roommate_like:{item}",
-                            (),
-                        )
-                    )
-                    rm_added = True
-
-            if not rm_revoked and not rm_added:
-                rm_content = non_budget_clause
-                if not re.search(r"(室友|舍友)", rm_content):
-                    rm_content = re.sub(r"^(?:她|他|对方)", "室友", rm_content)
-                slot = "" if is_additive else "pref:roommate_like"
-                ops.append(
-                    (
-                        "add",
-                        f"pref:roommate:{event_id}:{idx}",
-                        rm_content,
-                        slot,
-                        ("室友喜欢", "舍友喜欢", "室友讨厌") if slot else (),
-                    )
-                )
-            matched_structured = True
-            matched_roommate_or_gift = True
-            has_structured = True
-
-        # 5. Gift plan (independent of budget)
-        if _GIFT_RE.search(non_budget_clause):
-            slot = "" if is_additive else "pref:gift"
-            ops.append(
-                (
-                    "add",
-                    f"pref:gift:{event_id}:{idx}",
-                    non_budget_clause,
-                    slot,
-                    ("生日", "礼物", "猫猫杯") if slot else (),
-                )
-            )
-            matched_structured = True
-            matched_roommate_or_gift = True
-            has_structured = True
-
-        # 6. User preference (target-specific slots)
-        if not matched_structured and not matched_roommate_or_gift and _USER_PREF_RE.search(non_budget_clause):
-            pref_working = non_budget_clause
-            revoked_any = False
-            for m in list(_USER_UNLIKE_ITEM_RE.finditer(pref_working)):
-                for item in _clean_pref_items(m.group(1)):
-                    ops.append(("supersede", f"pref:user_like:{item}", (item,)))
-                    revoked_any = True
-            pref_working = _USER_UNLIKE_ITEM_RE.sub(" ", pref_working).strip()
-
-            added_any = False
-            for m in _USER_LIKE_ITEM_RE.finditer(pref_working):
-                for item in _clean_pref_items(m.group(1)):
-                    ops.append(
-                        (
-                            "add",
-                            f"pref:user_like:{item}:{event_id}:{idx}",
-                            f"我喜欢{item}",
-                            f"pref:user_like:{item}",
-                            (),
-                        )
-                    )
-                    added_any = True
-
-            if not revoked_any and not added_any:
-                slot = "" if is_additive else "pref:user_like"
-                ops.append(
-                    (
-                        "add",
-                        f"pref:user_like:{event_id}:{idx}",
-                        non_budget_clause,
-                        slot,
-                        ("我喜欢", "我爱喝", "我爱吃") if slot else (),
-                    )
-                )
-            matched_structured = True
-            has_structured = True
-
-        # 7. Schedule / general facts (or preserved unrelated clauses during legacy compound-row migration)
-        if not matched_structured:
-            if _SCHEDULE_RE.search(non_budget_clause):
-                ops.append(("add", f"pref:schedule:{event_id}:{idx}", non_budget_clause, "", ()))
-            elif _GENERAL_FACT_RE.search(non_budget_clause):
-                ops.append(("add", f"pref:general:{event_id}:{idx}", non_budget_clause, "", ()))
-            elif preserve_unmatched:
-                ops.append(
-                    (
-                        "add",
-                        f"pref:legacy_preserved:{event_id}:{idx}",
-                        non_budget_clause,
-                        f"pref:legacy_preserved:{event_id}:{idx}",
-                        (),
-                    )
-                )
-
-    return ops, has_structured
 
 
 def estimate_tokens(text: str) -> int:
@@ -428,19 +159,6 @@ def summary_prompt_units(previous: str, transcript: str) -> int:
     """Exact estimated units for the full summarizer request (system prompt + delimiters + previous + transcript)."""
     user_content = f"旧摘要：{previous or '（无）'}\n新增对话：\n{transcript}"
     return estimate_tokens(SUMMARY_SYSTEM_PROMPT) + 4 + estimate_tokens(user_content) + 4
-
-
-def is_question_text(text: str) -> bool:
-    clean = text.strip()
-    if not clean:
-        return False
-    if _QUESTION_END_RE.search(clean):
-        return True
-    if _QUESTION_WORD_RE.search(clean):
-        # Allow declarative statements containing digits + explicit assignment unless clearly interrogative
-        if re.search(r"(多少|什么|哪个|哪里|哪种|吗|呢|是不是|有没有|记得.*吗)", clean):
-            return True
-    return False
 
 
 @dataclass
@@ -681,23 +399,24 @@ class PresenceSession:
             self.log_event("turn.drop_stale_epoch", client_epoch=client_epoch)
             return None
 
+        event_id = f"ev-{uuid4().hex[:12]}"
+        next_id = self.turn_id + 1
+        if self.mode == "private":
+            ops, _ = extract_private_fact_ops(text, event_id)
+            db_id = self.private_memory.apply_fact_ops(ops, event_id, user_turn=(next_id, text))
+            history = self.private_history
+        else:
+            ops = extract_public_fact_ops(text, event_id)
+            db_id = self.public_memory.apply_fact_ops(
+                ops, event_id, source_type="public_chat", user_turn=(next_id, text)
+            )
+            history = self.public_history
+
+        # Publish in-memory turn state only after the domain transaction succeeded.
         self.start_reply_turn()
         self._observations.clear()
-
-        event_id = f"ev-{uuid4().hex[:12]}"
         self._last_user_event_id = event_id
-        if self.mode == "private":
-            db_id = self.private_memory.append_turn("user", text, self.turn_id, "user_input")
-            self.private_history.append(
-                TurnMessage(role="user", text=text, turn_id=self.turn_id, status="user_input", db_id=db_id)
-            )
-            self._extract_user_facts_private(text, event_id)
-        else:
-            db_id = self.public_memory.append_turn("user", text, self.turn_id, "user_input")
-            self.public_history.append(
-                TurnMessage(role="user", text=text, turn_id=self.turn_id, status="user_input", db_id=db_id)
-            )
-            self._extract_user_facts_public(text, event_id)
+        history.append(TurnMessage(role="user", text=text, turn_id=next_id, status="user_input", db_id=db_id))
 
         self._persist_mode_meta()
         self.log_event("user.message", turn_id=self.turn_id, text_len=len(text))
@@ -1124,8 +843,8 @@ class PresenceSession:
             domain="private",
             persona_parts=[SHARED_PERSONA, "当前处于独处私聊模式。"],
             facts=[f"- [{f.source_type}] {f.content}" for f in priv_facts],
-            summary_text=summary_text,
-            resume_note=resume_note,
+            summary_text=self.private_memory.private_recall_text(summary_text),
+            resume_note=self.private_memory.private_recall_text(resume_note),
             history=self.private_history,
         )
 
@@ -1147,7 +866,7 @@ class PresenceSession:
             domain="private",
             persona_parts=[SHARED_PERSONA, "当前处于独处私聊模式，正在近距离看用户举起的物品。"],
             facts=[f"- [{f.source_type}] {f.content}" for f in priv_facts],
-            summary_text=summary_text,
+            summary_text=self.private_memory.private_recall_text(summary_text),
             resume_note="",
             history=history_with_obs,
         )
@@ -1257,43 +976,6 @@ class PresenceSession:
         )
         self.log_event("obs.committed", obs_id=obs_id, label=obs.label)
         return True
-
-    @staticmethod
-    def _clean_pref_items(raw_segment: str) -> list[str]:
-        return _clean_pref_items(raw_segment)
-
-    @staticmethod
-    def _clean_allergen_items(raw_segment: str) -> list[str]:
-        return _clean_allergen_items(raw_segment)
-
-    def _extract_user_facts_private(self, text: str, event_id: str) -> None:
-        ops, _ = extract_private_fact_ops(text, event_id, preserve_unmatched=False)
-        for op in ops:
-            if op[0] == "supersede":
-                _, slot_key, legacy_terms = op
-                self.private_memory.supersede_slot(slot_key, legacy_match_terms=legacy_terms)
-            elif op[0] == "add":
-                _, fact_key, content, slot_key, legacy_terms = op
-                self.private_memory.add_fact(
-                    fact_key=fact_key,
-                    content=content,
-                    source_type="private_chat",
-                    event_id=event_id,
-                    slot_key=slot_key,
-                    legacy_match_terms=legacy_terms,
-                )
-
-    def _extract_user_facts_public(self, text: str, event_id: str) -> None:
-        clean = text.strip()
-        if not clean or is_question_text(clean):
-            return
-        if any(marker in clean for marker in ("天气", "午餐", "晚饭", "课表", "作业", "公开")):
-            self.public_memory.add_fact(
-                fact_key=f"pub:{event_id}",
-                content=clean,
-                source_type="public_chat",
-                event_id=event_id,
-            )
 
     def schedule_summary(self, summarize: Callable[[str, str], Awaitable[str]]) -> None:
         domain: Mode = self.mode

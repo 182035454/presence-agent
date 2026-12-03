@@ -1,0 +1,83 @@
+/** Supply normalized mono PCM and an optional probability computed on-device (e.g. Silero).
+ * No audio capture, transcription, network clients, or DOM. The host fans the synchronous
+ * event out to audio, lips, captions, gestures and the existing controller WebSocket.
+ */
+export interface TurnScope {
+  mode_epoch: number
+  turn_id: number
+}
+export interface LocalSpeechCapabilities {
+  mode: 'private' | 'public'
+  localVad: boolean
+  localAsr: boolean
+}
+export interface VadFrame extends TurnScope {
+  samples: Float32Array
+  sampleRate: number
+  playing: boolean
+  probability?: number
+}
+export type InterruptEvent = TurnScope & { type: 'turn.interrupt' }
+
+export class VadInterruptController {
+  private scope?: TurnScope
+  private privateMode = true
+  private manualOnly = true
+  private fired = false
+  private voicedMs = 0
+  private playing?: boolean
+  private readonly cancel: (e: InterruptEvent) => void
+
+  constructor(cancel: (e: InterruptEvent) => void) {
+    this.cancel = cancel
+  }
+
+  begin(scope: TurnScope, capabilities: LocalSpeechCapabilities): 'manual' | 'voice' {
+    if (!this.matches(scope)) this.fired = false
+    this.scope = {...scope}
+    this.voicedMs = 0
+    this.playing = undefined
+    this.privateMode = capabilities.mode === 'private'
+    // In private mode losing either local model leaves push-button / typed input only.
+    this.manualOnly = this.privateMode && !(capabilities.localVad && capabilities.localAsr)
+    return this.manualOnly ? 'manual' : 'voice'
+  }
+
+  end(scope: TurnScope): void {
+    if (this.matches(scope)) {
+      this.scope = undefined
+      this.voicedMs = 0
+    }
+  }
+
+  private matches(scope: TurnScope): boolean {
+    return this.scope?.turn_id === scope.turn_id && this.scope?.mode_epoch === scope.mode_epoch
+  }
+
+  manualInterrupt(scope: TurnScope): void {
+    if (!this.scope || this.fired || !this.matches(scope)) return
+    this.fired = true
+    this.cancel({type: 'turn.interrupt', mode_epoch: scope.mode_epoch, turn_id: scope.turn_id})
+  }
+
+  frame(f: VadFrame): void {
+    if (this.manualOnly || this.fired || !this.matches(f)) return
+    const ms = 1000 * f.samples.length / f.sampleRate
+    if (!(ms > 0 && ms <= 100)) {
+      this.voicedMs = 0
+      return
+    }
+    if (this.playing !== f.playing) this.voicedMs = 0
+    this.playing = f.playing
+    let power = 0
+    for (const x of f.samples) power += x * x
+    const rms = Math.sqrt(power / f.samples.length)
+    const p = f.probability
+    const voiced = p === undefined
+      ? !this.privateMode && rms >= (f.playing ? 0.085 : 0.032)
+      : p <= 1 && p >= (f.playing ? 0.88 : 0.67) && rms >= (f.playing ? 0.022 : 0.009)
+    this.voicedMs = Number.isFinite(rms) && voiced ? this.voicedMs + ms : 0
+    if (this.voicedMs >= (f.playing ? 300 : 140)) this.manualInterrupt(f)
+  }
+}
+

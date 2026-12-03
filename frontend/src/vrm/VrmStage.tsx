@@ -4,16 +4,21 @@ import { loadAvatar, relaxArms, framePortrait, type AvatarRig, type AvatarSource
 import { IdleBehavior } from "./idleBehavior";
 import { VrmaPlayer } from "./vrmaPlayer";
 import { GazeTarget } from "../types";
+import type { MouthFrame } from "../audio/lipSyncEngine";
+import type { TurnPerformance } from "../audio/turnPerformance";
+import { MicroActing } from "./microActing";
 
 interface VrmStageProps {
   gazeRef: React.MutableRefObject<GazeTarget>;
-  readInteraction: () => { tick: number; active: boolean; mouth: number };
+  readInteraction: () => { tick: number; active: boolean; mouth: number | MouthFrame };
+  performanceTrack: TurnPerformance;
   source: AvatarSource;
 }
 
 export const VrmStage: React.FC<VrmStageProps> = ({
   gazeRef,
   readInteraction,
+  performanceTrack,
   source,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -61,6 +66,8 @@ export const VrmStage: React.FC<VrmStageProps> = ({
     scene.add(rimLight);
 
     // World-space target that VRM eyes track
+    const actor = new MicroActing(source.format);
+    performanceTrack.bind(actor);
     const lookTargetObj = new THREE.Object3D();
     lookTargetObj.position.set(0, 1.42, 2.0);
     scene.add(lookTargetObj);
@@ -77,6 +84,10 @@ export const VrmStage: React.FC<VrmStageProps> = ({
       angles.set(pitch * pitchRollSign, yaw, roll * pitchRollSign);
       bone?.quaternion.multiply(delta.setFromEuler(angles));
     }
+    function addArm(joint: "rightShoulder" | "rightUpperArm" | "rightLowerArm", radians: number) {
+      const rest = rig?.rest?.[joint];
+      if (rest && radians) rest.bone.quaternion.multiply(delta.setFromAxisAngle(rest.axis, radians));
+    }
     let disposed = false;
     setStatusText(`正在加载 ${source.name}…`);
     loadAvatar(source, lookTargetObj).then(avatar => {
@@ -87,7 +98,7 @@ export const VrmStage: React.FC<VrmStageProps> = ({
       relaxArms(avatar);
       scene.add(avatar.root);
       portrait = framePortrait(avatar, camera);
-      for (const joint of ["spine", "chest", "neck", "head", "leftEye", "rightEye"] as const) {
+      for (const joint of ["spine", "chest", "neck", "head", "leftEye", "rightEye", "rightShoulder", "rightUpperArm", "rightLowerArm"] as const) {
         if (joint === "spine" && !avatar.vrm) continue;
         const bone = avatar.bones[joint];
         if (bone) baseRotations.set(bone, new THREE.Quaternion());
@@ -109,9 +120,8 @@ export const VrmStage: React.FC<VrmStageProps> = ({
     let motionStarted = false;
     let gazeWeight = 1;
     let smoothLean = 0;
-    let smoothMouth = 0;
+    let chestBaseY = 0;
     let smoothHappy = 0;
-    let nextBlinkAt = 2.4;
 
     let rafId = 0;
 
@@ -154,11 +164,12 @@ export const VrmStage: React.FC<VrmStageProps> = ({
         gazeWeight = damp(gazeWeight, motion?.isHabit ? 0.15 : 1, active ? 12 : 7);
         smoothLean = damp(smoothLean, g.leanIn, 5);
         smooth.blinkFloor = damp(smooth.blinkFloor, motion?.blinkFloor ?? pose.blinkFloor, 12);
-        smoothMouth = damp(smoothMouth, Math.min(1, interaction.mouth + pose.mouthAdd), 24);
+        const acting = performanceTrack.sample(actor, { gazeYaw: x * 0.06, gazePitch: y * 0.03 });
         smoothHappy = damp(smoothHappy, (g.glanceMode === "bystander" ? 0 : 0.12) + (motion?.happyAdd ?? pose.happyAdd), 9);
 
         const { spine, chest, neck, head, leftEye, rightEye } = rig.bones;
-        const pitch = smooth.headX * gazeWeight, yaw = smooth.headY * gazeWeight;
+        const pitch = (smooth.headX + acting.eyeHead.headPitch) * gazeWeight;
+        const yaw = (smooth.headY + acting.eyeHead.headYaw) * gazeWeight;
         let chestPitch = smoothLean * 0.1 * gazeWeight;
         if (!motion) {
           const sway = active ? 0 : Math.sin(t * 0.85) * 0.012;
@@ -170,28 +181,35 @@ export const VrmStage: React.FC<VrmStageProps> = ({
           if (rig.vrm) rotateBone(spine, breathe * 0.4 + smoothLean * 0.08 + smooth.spineX, 0, smooth.spineZ);
           chestPitch += breathe + smooth.chestX;
         }
-        rotateBone(chest, chestPitch, yaw * 0.17, 0);
+        const body = acting.upperBody;
+        rotateBone(chest, chestPitch + body.chestPitch, yaw * 0.17 + body.chestYaw, 0);
+        if (chest) {
+          chestBaseY = chest.position.y;
+          chest.position.y += acting.ambient.breathMeters * portrait.height / 1.6;
+        }
+        addArm("rightShoulder", -body.rightShoulderRoll);
+        addArm("rightUpperArm", body.rightArmPitch);
+        addArm("rightLowerArm", body.rightElbowFlex);
         const headShare = neck ? 0.5 : 1;
         rotateBone(neck, pitch * 0.5, yaw * 0.5, 0);
         rotateBone(head, pitch * headShare, yaw * headShare, smooth.headZ * gazeWeight);
         const { head: anchor, height } = portrait;
-        lookTargetObj.position.set(anchor.x + smooth.eyeX * height * 0.75,
-          anchor.y + smooth.eyeY * height * 0.32, anchor.z + height);
+        const eyeYaw = acting.eyeHead.gazeYaw, eyePitch = acting.eyeHead.gazePitch;
+        lookTargetObj.position.set(anchor.x + height * (smooth.eyeX * 0.75 + eyeYaw),
+          anchor.y + height * (smooth.eyeY * 0.32 + eyePitch), anchor.z + height);
         if (motion && head) {
           headForward.set(0, 0, height * pitchRollSign).applyQuaternion(head.getWorldQuaternion(delta));
           lookTargetObj.position.lerp(headForward.add(head.getWorldPosition(headPosition)), 1 - gazeWeight);
         }
-        for (const eye of [leftEye, rightEye]) rotateBone(eye, -smooth.eyeY * 0.16 * gazeWeight, smooth.eyeX * 0.26 * gazeWeight, 0);
-
-        // L3: Lip-sync + natural blink + subtle expression
-        const blinkTime = t - nextBlinkAt;
-        const blink = blinkTime >= 0 && blinkTime < 0.14 ? Math.sin(blinkTime / 0.14 * Math.PI) : 0;
-        if (blinkTime >= 0.14) nextBlinkAt = t + 2.6 + Math.random() * 2.8;
-        rig.express(smoothMouth, smooth.blinkFloor + (1 - smooth.blinkFloor) * blink, smoothHappy);
+        for (const eye of [leftEye, rightEye]) {
+          rotateBone(eye, -(smooth.eyeY * 0.16 + eyePitch) * gazeWeight, (smooth.eyeX * 0.26 + eyeYaw) * gazeWeight, 0);
+        }
+        rig.express(interaction.mouth, smooth.blinkFloor + (1 - smooth.blinkFloor) * acting.ambient.blink, smoothHappy);
         rig.update(dt);
       }
 
       renderer.render(scene, camera);
+      if (rig?.bones.chest) rig.bones.chest.position.y = chestBaseY;
       // The mixer can skip unchanged or untracked bones. Leave it the clean pose for its next frame.
       for (const [bone, base] of baseRotations) bone.quaternion.copy(base);
     };
@@ -211,6 +229,7 @@ export const VrmStage: React.FC<VrmStageProps> = ({
       disposed = true;
       cancelAnimationFrame(rafId);
       resize.disconnect();
+      performanceTrack.bind();
       player?.dispose();
       rig?.dispose();
       renderer.dispose();
@@ -218,7 +237,7 @@ export const VrmStage: React.FC<VrmStageProps> = ({
         container.removeChild(renderer.domElement);
       }
     };
-  }, [source, gazeRef, readInteraction]);
+  }, [source, gazeRef, readInteraction, performanceTrack]);
 
   return (
     <div className="stage-wrap">

@@ -65,6 +65,27 @@ function serveFile(req: any, res: any, filePath: string): void {
   fs.createReadStream(filePath).pipe(res);
 }
 
+// Arbitrary --outDir may refer to an existing directory that Vite does not empty.
+// Refuse unsafe release contents instead of deleting someone else's files.
+function checkReleaseTree(root: string, requireReadme = false) {
+  if (!fs.existsSync(root)) return;
+  const pending = [root];
+  const mmd = path.join(root, "mmd");
+  while (pending.length) {
+    const dir = pending.pop()!;
+    const insideMmd = path.relative(root, dir).toLowerCase() === "mmd";
+    for (const item of fs.readdirSync(dir, { withFileTypes: true })) {
+      const file = path.join(dir, item.name);
+      if (item.isSymbolicLink() || /\.pmx$/i.test(item.name) ||
+          (insideMmd && (item.name !== "README.md" || !item.isFile()))) {
+        throw new Error(`Unsafe release asset: ${path.relative(root, file)}. Use a clean --outDir.`);
+      }
+      if (item.isDirectory()) pending.push(file);
+    }
+  }
+  if (requireReadme && !fs.existsSync(path.join(mmd, "README.md"))) throw new Error("Missing release mmd/README.md");
+}
+
 function safePublicAssetsPlugin() {
   const publicRoot = path.resolve(__dirname, "public");
   const mmdRoot = path.resolve(publicRoot, "mmd");
@@ -111,6 +132,9 @@ function safePublicAssetsPlugin() {
       const previewMmdDir = path.resolve(resolvedOutDir, "mmd");
       attachMmd404Guard(server.middlewares, fs.existsSync(previewMmdDir) ? previewMmdDir : null);
     },
+    generateBundle(outputOptions: { dir?: string }) {
+      checkReleaseTree(outputOptions.dir ? path.resolve(outputOptions.dir) : resolvedOutDir);
+    },
     writeBundle(outputOptions: { dir?: string }) {
       const targetOut = outputOptions.dir ? path.resolve(outputOptions.dir) : resolvedOutDir;
       for (const relFile of PUBLIC_FILE_WHITELIST) {
@@ -124,8 +148,12 @@ function safePublicAssetsPlugin() {
         const srcDir = path.resolve(publicRoot, relDir);
         if (!fs.existsSync(srcDir)) continue;
         const dstDir = path.resolve(targetOut, relDir);
-        fs.cpSync(srcDir, dstDir, { recursive: true, force: true });
+        fs.cpSync(srcDir, dstDir, {
+          recursive: true, force: true,
+          filter: file => !/\.pmx$/i.test(file) && !fs.lstatSync(file).isSymbolicLink(),
+        });
       }
+      checkReleaseTree(targetOut, true);
     },
   };
 }

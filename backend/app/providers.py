@@ -2,16 +2,20 @@ from __future__ import annotations
 
 from array import array
 from collections.abc import Callable
+from contextlib import aclosing
+from contextvars import ContextVar
 from dataclasses import dataclass
 import asyncio
 import base64
 import io
+from inspect import signature
 import json
 import math
 import re
 import struct
 import sys
 from typing import AsyncIterator
+from urllib.parse import urlsplit
 from uuid import uuid4
 import wave
 
@@ -23,6 +27,7 @@ from .state import SUMMARY_SYSTEM_PROMPT
 
 SAMPLE_RATE = 24000
 SENTENCE_END = re.compile(r'''(?:[。！？!?；;\n]+|(?<!\d)\.|\.(?=\D))[”’」』"']*''')
+FIRST_COMMA = re.compile(r"[，、]|(?<![0-9]),(?![0-9])")
 _UNCERTAIN_VISION_RE = re.compile(r"(不确定|看不清|无法辨认|太模糊|未收到画面)")
 
 
@@ -37,8 +42,28 @@ def take_sentences(text: str) -> tuple[list[str], str]:
     return sentences, text[start:]
 
 
-async def text_sentences(text: str) -> AsyncIterator[str]:
-    sentences, tail = take_sentences(text)
+# Per-turn timing hook inherited by the bounded workers. No prompt or PCM crosses it.
+turn_timing: ContextVar[Callable[[str], None] | None] = ContextVar("turn_timing", default=None)
+
+
+def _mark(name: str) -> None:
+    if callback := turn_timing.get():
+        callback(name)
+
+
+def take_phrases(text: str, first: bool) -> tuple[list[str], str]:
+    """Only the opening phrase uses an early comma, leaving subsequent cadence intact."""
+    if first:
+        end = SENTENCE_END.search(text)
+        for comma in FIRST_COMMA.finditer(text, 0, end.start() if end else len(text)):
+            if len(text[:comma.start()].strip()) >= 8:
+                rest, tail = take_sentences(text[comma.end():])
+                return [text[:comma.end()].strip(), *rest], tail
+    return take_sentences(text)
+
+
+async def text_sentences(text: str, *, early: bool = False) -> AsyncIterator[str]:
+    sentences, tail = take_phrases(text, early)
     for sentence in sentences:
         yield sentence
     if tail.strip():
@@ -78,23 +103,88 @@ def wav_bytes_to_mono_pcm(wav_bytes: bytes) -> tuple[bytes, int]:
         raw = wf.readframes(wf.getnframes())
     if sampwidth != 2:
         raise ValueError(f"Unsupported WAV sample width: {sampwidth * 8}-bit (expected 16-bit PCM)")
-    if not raw:
-        return b"", src_rate
+    return _downmix(raw, channels), src_rate
 
+
+def _downmix(raw: bytes, channels: int) -> bytes:
+    if channels == 1:
+        return raw
     samples = array("h")
     samples.frombytes(raw)
     if sys.byteorder != "little":
         samples.byteswap()
 
-    if channels > 1:
-        frame_count = len(samples) // channels
-        mono = array("h", (sum(samples[i * channels : (i + 1) * channels]) // channels for i in range(frame_count)))
-    else:
-        mono = samples
+    mono = array("h", (sum(samples[i:i + channels]) // channels for i in range(0, len(samples), channels)))
 
     if sys.byteorder != "little":
         mono.byteswap()
-    return mono.tobytes(), src_rate
+    return mono.tobytes()
+
+
+async def _read_wav_pcm(parts: AsyncIterator[bytes], chunk_samples: int) -> AsyncIterator[tuple[bytes, int]]:
+    """Read exactly one header or output block, even when HTTP splits a sample or pads a chunk."""
+    pending = memoryview(b"")
+
+    async def read(size: int) -> bytes:
+        nonlocal pending
+        result = bytearray()
+        while len(result) < size:
+            if not pending:
+                part = await anext(parts, None)
+                if part is None:
+                    break
+                pending = memoryview(part)
+            n = min(size - len(result), len(pending))
+            result.extend(pending[:n])
+            pending = pending[n:]
+        return bytes(result)
+
+    async def exact(size: int) -> bytes:
+        block = await read(size)
+        if len(block) != size:
+            raise ValueError("Truncated WAV")
+        return block
+
+    riff = await exact(12)
+    if riff[:4] != b"RIFF" or riff[8:] != b"WAVE":
+        raise ValueError("Expected RIFF/WAVE")
+    channels = rate = 0
+    while True:
+        kind, size = struct.unpack("<4sI", await exact(8))
+        if kind == b"data":
+            if not channels:
+                raise ValueError("WAV data before fmt")
+            width = channels * 2
+            unknown = size == 0xffffffff
+            while unknown or size:
+                n = chunk_samples * width if unknown else min(size, chunk_samples * width)
+                block = await read(n)
+                if len(block) % width or (not unknown and len(block) != n):
+                    raise ValueError("Incomplete WAV frames")
+                if block:
+                    yield _downmix(block, channels), rate
+                if len(block) < n:
+                    break
+                if not unknown:
+                    size -= n
+            return
+        remaining = size + (size % 2)
+        if kind == b"fmt ":
+            if size < 16:
+                raise ValueError("Short WAV format")
+            codec, channels, rate, _, align, bits = struct.unpack("<HHIIHH", await exact(16))
+            remaining -= 16
+            if codec == 0xfffe and size >= 40:
+                extension = await exact(24)
+                remaining -= 24
+                if extension[8:] == bytes.fromhex("0100000000001000800000aa00389b71"):
+                    codec = 1
+            if codec != 1 or bits != 16 or not 1 <= channels <= 64 or not rate or align != 2 * channels:
+                raise ValueError("Expected 16-bit PCM WAV")
+        while remaining:
+            n = min(65536, remaining)
+            await exact(n)
+            remaining -= n
 
 
 def wav_bytes_to_pcm24k(wav_bytes: bytes, target_rate: int = SAMPLE_RATE) -> bytes:
@@ -180,17 +270,22 @@ class ModelAdapters:
                 )
                 if asyncio.iscoroutine(res):
                     await res
-            async for sentence in text_sentences(self._replay_reply(messages, mode)):
+            _mark("llm_first_token_ms")
+            async for sentence in text_sentences(self._replay_reply(messages, mode), early=True):
                 yield sentence
             return
 
         pending = ""
-        async for token in self._chat_tokens(
+        first = True
+        async with aclosing(self._chat_tokens(
             messages, should_send=should_send, on_http_request=on_http_request
-        ):
-            sentences, pending = take_sentences(pending + token)
-            for sentence in sentences:
-                yield sentence
+        )) as tokens:
+            async for token in tokens:
+                _mark("llm_first_token_ms")
+                sentences, pending = take_phrases(pending + token, first)
+                for sentence in sentences:
+                    first = False
+                    yield sentence
         if pending.strip():
             yield pending.strip()
 
@@ -331,44 +426,48 @@ class ModelAdapters:
             return VisionResult(summary=detail, suggested_reply=f"我凑近看清了，{detail}")
 
     async def stream_voice_pcm_with_rate(
-        self, sentence: str, chunk_samples: int = 4800
+        self, sentence: str, chunk_samples: int = 2400
     ) -> AsyncIterator[tuple[int, str, int, int]]:
         """Yield (sample_offset, pcm_b64, total_samples, sample_rate) per chunk without shared rate races."""
+        if chunk_samples < 1:
+            raise ValueError("chunk_samples must be positive")
+        offset = 0
         if self.cfg.tts_provider == "dashscope" and self.cfg.dashscope_api_key:
             self.last_sample_rate = SAMPLE_RATE
-            offset = 0
-            async for piece in self._cosyvoice_pcm(sentence):
-                end = offset + len(piece) // 2
-                yield offset, base64.b64encode(piece).decode("ascii"), end, SAMPLE_RATE
-                offset = end
+            async with aclosing(self._cosyvoice_pcm(sentence)) as stream:
+                async for piece in stream:
+                    end = offset + len(piece) // 2
+                    yield offset, base64.b64encode(piece).decode("ascii"), end, SAMPLE_RATE
+                    offset = end
             return
 
         if self.cfg.tts_provider in ("openai", "jingjing") and self.cfg.tts_base_url:
-            pcm, sample_rate = await self._openai_speech_pcm(sentence)
-            self.last_sample_rate = sample_rate
-        else:
-            sample_rate = SAMPLE_RATE
-            self.last_sample_rate = SAMPLE_RATE
-            pcm = await asyncio.to_thread(synthesize_synthetic_pcm, sentence, SAMPLE_RATE)
+            async with aclosing(self._openai_speech_pcm(sentence, chunk_samples)) as stream:
+                async for piece, rate in stream:
+                    self.last_sample_rate = rate
+                    end = offset + len(piece) // 2
+                    yield offset, base64.b64encode(piece).decode("ascii"), end, rate
+                    offset = end
+            return
 
-        bytes_per_chunk = chunk_samples * 2
-        offset_samples = 0
-        for start in range(0, len(pcm), bytes_per_chunk):
-            piece = pcm[start : start + bytes_per_chunk]
-            end = offset_samples + len(piece) // 2
-            yield offset_samples, base64.b64encode(piece).decode("ascii"), end, sample_rate
-            offset_samples = end
+        self.last_sample_rate = SAMPLE_RATE
+        _mark("tts_request_ms")
+        pcm = await asyncio.to_thread(synthesize_synthetic_pcm, sentence, SAMPLE_RATE)
+        for start in range(0, len(pcm), chunk_samples * 2):
+            piece = pcm[start:start + chunk_samples * 2]
+            end = offset + len(piece) // 2
+            yield offset, base64.b64encode(piece).decode("ascii"), end, SAMPLE_RATE
+            offset = end
 
     async def stream_voice_pcm(
-        self, sentence: str, chunk_samples: int = 4800
+        self, sentence: str, chunk_samples: int = 2400
     ) -> AsyncIterator[tuple[int, str, int]]:
         """Backward-compatible 3-tuple PCM stream (sample_offset, pcm_b64, total_samples)."""
-        async for offset, pcm_b64, total, _rate in self.stream_voice_pcm_with_rate(
-            sentence, chunk_samples=chunk_samples
-        ):
-            yield offset, pcm_b64, total
+        async with aclosing(self.stream_voice_pcm_with_rate(sentence, chunk_samples)) as stream:
+            async for offset, pcm_b64, total, _rate in stream:
+                yield offset, pcm_b64, total
 
-    async def _openai_speech_pcm(self, sentence: str) -> tuple[bytes, int]:
+    async def _openai_speech_pcm(self, sentence: str, chunk_samples: int) -> AsyncIterator[tuple[bytes, int]]:
         url = f"{self.cfg.tts_base_url.rstrip('/')}/audio/speech"
         self._assert_voice_target_allowed(url, "openai")
         headers = {"Content-Type": "application/json"}
@@ -381,11 +480,14 @@ class ModelAdapters:
             "response_format": "wav",
             "speed": self.cfg.tts_speed,
         }
-        async with httpx.AsyncClient(timeout=180.0, trust_env=not is_loopback_url(url)) as client:
-            resp = await client.post(url, headers=headers, json=payload)
-            resp.raise_for_status()
-            wav_bytes = resp.content
-        return await asyncio.to_thread(wav_bytes_to_mono_pcm, wav_bytes)
+        async with httpx.AsyncClient(timeout=180.0, trust_env=not is_loopback_url(url), follow_redirects=False) as client:
+            _mark("tts_request_ms")
+            async with client.stream("POST", url, headers=headers, json=payload) as resp:
+                resp.raise_for_status()
+                async with aclosing(resp.aiter_bytes()) as body:
+                    async with aclosing(_read_wav_pcm(body, chunk_samples)) as pcm:
+                        async for block in pcm:
+                            yield block
 
     async def _cosyvoice_pcm(self, sentence: str) -> AsyncIterator[bytes]:
         self._assert_voice_target_allowed(self.cfg.tts_ws_url, "dashscope")
@@ -396,7 +498,14 @@ class ModelAdapters:
             return json.dumps({"header": {"action": action, "task_id": task_id, "streaming": "duplex"}, "payload": payload})
 
         headers = {"Authorization": f"Bearer {self.cfg.dashscope_api_key}"}
-        async with connect(self.cfg.tts_ws_url, additional_headers=headers, open_timeout=15) as ws:
+        options = {}
+        if self.cfg.provider_mode in ("local", "replay"):
+            # An explicit host pins the connection and forbids cross-origin WS redirects.
+            options["host"] = urlsplit(self.cfg.tts_ws_url).hostname
+            if "proxy" in signature(connect).parameters:  # proxy discovery was added in websockets 15
+                options["proxy"] = None
+        _mark("tts_request_ms")
+        async with connect(self.cfg.tts_ws_url, additional_headers=headers, open_timeout=15, **options) as ws:
             await ws.send(command("run-task", {
                 "task_group": "audio", "task": "tts", "function": "SpeechSynthesizer",
                 "model": self.cfg.tts_model, "input": {},

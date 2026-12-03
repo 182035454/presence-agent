@@ -1,3 +1,5 @@
+import { LipSyncEngine, type MouthFrame } from "./lipSyncEngine.ts";
+
 const SAMPLE_RATE = 24000;
 const FADE_SECONDS = 0.02;
 
@@ -23,6 +25,8 @@ export class PcmPlayer {
   private analyserData: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(256));
   private turnGain: GainNode | null = null;
 
+  private readonly lips = new LipSyncEngine();
+  private readonly phrases = new Map<number, string>();
   private activeSources: ActiveSource[] = [];
   private nextStartTime = 0;
 
@@ -38,12 +42,12 @@ export class PcmPlayer {
   private pendingStartTimers = new Set<number>();
   private deferredStarts: Array<() => void> = [];
   private onAck?: (payload: PlaybackAckPayload) => void;
-  private onSegmentStart?: (epoch: number, turnId: number, segmentId: number) => void;
+  private onSegmentStart?: (epoch: number, turnId: number, segmentId: number, startTime: number) => void;
   private onAudioBlocked?: (blocked: boolean) => void;
 
   constructor(
     onAck?: (payload: PlaybackAckPayload) => void,
-    onSegmentStart?: (epoch: number, turnId: number, segmentId: number) => void,
+    onSegmentStart?: (epoch: number, turnId: number, segmentId: number, startTime: number) => void,
     onAudioBlocked?: (blocked: boolean) => void
   ) {
     this.onAck = onAck;
@@ -57,6 +61,7 @@ export class PcmPlayer {
     }
     this.pendingStartTimers.clear();
     this.startedSegments.clear();
+    this.phrases.clear();
     this.deferredStarts = [];
   }
 
@@ -97,14 +102,13 @@ export class PcmPlayer {
 
   public syncEpoch(epoch: number): void {
     if (epoch > this.acceptedEpoch) {
+      this.lips.cancel(this.acceptedEpoch);
+      this.stopActive();
       this.acceptedEpoch = epoch;
-      this.lastFullSegmentId = 0;
-      this.completedSegments.clear();
-      this.segmentEndTimes.clear();
     }
   }
 
-  public beginSegment(epoch: number, turnId: number, _segmentId: number): boolean {
+  public beginSegment(epoch: number, turnId: number, segmentId: number, text = ""): boolean {
     if (epoch !== this.acceptedEpoch || turnId <= this.minAcceptedTurnId || turnId < this.activeTurnId) return false;
     const ctx = this.ensureContext();
     if (turnId !== this.activeTurnId) {
@@ -117,6 +121,8 @@ export class PcmPlayer {
     } else if (!this.turnGain) {
       this.createFreshTurnGain(ctx);
     }
+    if (!this.lips.beginTurn(epoch, turnId)) return false;
+    if (text) this.phrases.set(segmentId, text);
     return true;
   }
 
@@ -127,7 +133,7 @@ export class PcmPlayer {
     pcmB64: string,
     sampleRate = SAMPLE_RATE
   ): boolean {
-    if (epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) {
+    if (!turnId || epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) {
       return false;
     }
     const ctx = this.ensureContext();
@@ -137,12 +143,14 @@ export class PcmPlayer {
     const sampleCount = Math.floor(raw.length / 2);
     if (sampleCount === 0) return false;
 
+    const pcm = new Int16Array(sampleCount);
     const floatData = new Float32Array(sampleCount);
     for (let i = 0; i < sampleCount; i++) {
       const lo = raw.charCodeAt(i * 2);
       const hi = raw.charCodeAt(i * 2 + 1);
       let val = (hi << 8) | lo;
       if (val >= 0x8000) val -= 0x10000;
+      pcm[i] = val;
       floatData[i] = val / 32768;
     }
 
@@ -154,7 +162,14 @@ export class PcmPlayer {
     source.buffer = buffer;
     source.connect(gain);
 
-    const startTime = Math.max(ctx.currentTime + 0.015, this.nextStartTime);
+    const startSample = Math.ceil(Math.max(ctx.currentTime + 0.015, this.nextStartTime) * rate - 1e-7);
+    const startTime = startSample / rate;
+    const text = this.phrases.get(segmentId);
+    this.phrases.delete(segmentId);
+    if (rate === 24000 || rate === 32000) {
+      this.lips.push({ epoch, turnId, sampleRate: rate, startSample, pcm,
+        phrase: text ? { text, durationSec: Math.max(0.2, Array.from(text).length / 5) } : undefined });
+    }
     const endTime = startTime + buffer.duration;
     this.nextStartTime = endTime;
     this.segmentEndTimes.set(segmentId, endTime);
@@ -164,7 +179,7 @@ export class PcmPlayer {
       this.startedSegments.add(segKey);
       const emitStart = () => {
         if (epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) return;
-        this.onSegmentStart?.(epoch, turnId, segmentId);
+        this.onSegmentStart?.(epoch, turnId, segmentId, startTime);
       };
       const scheduleStart = () => {
         if (epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) return;
@@ -209,6 +224,7 @@ export class PcmPlayer {
     const ctx = this.ctx;
     const endTime = this.segmentEndTimes.get(segmentId);
     if (!ctx || endTime === undefined) return;
+    if (endTime === this.nextStartTime) this.lips.endSegment(epoch, turnId);
 
     const acknowledge = () => {
       if (epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) return;
@@ -248,6 +264,8 @@ export class PcmPlayer {
   public stopActive(invalidateThroughTurnId?: number): void {
     const floor = Math.max(this.minAcceptedTurnId, this.activeTurnId, invalidateThroughTurnId ?? 0);
     this.minAcceptedTurnId = floor;
+    this.lips.cancel(this.acceptedEpoch, floor);
+    this.activeTurnId = 0;
     const oldGain = this.turnGain;
     this.turnGain = null;
     for (const source of this.activeSources) {
@@ -264,7 +282,6 @@ export class PcmPlayer {
     }
     this.activeSources = [];
     this.nextStartTime = 0;
-    this.activeTurnId = 0;
     this.lastFullSegmentId = 0;
     this.completedSegments.clear();
     this.segmentEndTimes.clear();
@@ -283,6 +300,7 @@ export class PcmPlayer {
     localCutMs: number;
   } {
     const t0 = performance.now();
+    this.lips.cancel(this.acceptedEpoch);
     this.safetyRev += 1;
     this.acceptedEpoch += 1;
 
@@ -352,6 +370,21 @@ export class PcmPlayer {
     }
   }
 
+  get currentEpoch(): number { return this.acceptedEpoch; }
+
+  get audibleTime(): number {
+    const ctx = this.ctx;
+    if (!ctx) return 0;
+    const latency = [ctx.outputLatency, ctx.baseLatency].find(value => Number.isFinite(value) && value > 0) ?? 0;
+    return Math.max(0, ctx.currentTime - latency);
+  }
+
+  getMouthFrame(): MouthFrame {
+    const rate = this.ctx?.sampleRate || SAMPLE_RATE;
+    const sample = this.ctx?.state === "running" ? Math.round(this.audibleTime * rate) : -1;
+    return this.lips.sampleAt(sample, rate);
+  }
+
   get currentTurnId(): number {
     return this.activeTurnId;
   }
@@ -366,7 +399,7 @@ export class PcmPlayer {
 
   /** Normalized post-gain audio amplitude [0..1] for mouth lip-sync */
   public getMouthAmplitude(): number {
-    if (!this.analyser || !this.ctx || this.ctx.state !== "running") return 0;
+    if (!this.activeTurnId || !this.analyser || !this.ctx || this.ctx.state !== "running") return 0;
     this.analyser.getByteTimeDomainData(this.analyserData);
     let sumSq = 0;
     for (let i = 0; i < this.analyserData.length; i++) {

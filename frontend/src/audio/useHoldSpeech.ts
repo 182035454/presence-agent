@@ -16,7 +16,7 @@ export function useHoldSpeech(onSend: (text: string, epoch: number) => void) {
     return () => { window.removeEventListener("blur", cancel); cancel(); };
   }, [cancel]);
 
-  function start(epoch: number) {
+  function start(epoch: number, localOnly = false) {
     if (!Recognizer) return;
     setError("");
     if (
@@ -30,7 +30,8 @@ export function useHoldSpeech(onSend: (text: string, epoch: number) => void) {
         () => {
           setHolding(false);
           setError("浏览器语音识别已提前结束，松开即可发送已转写内容。");
-        }
+        },
+        localOnly
       )
     ) {
       setHolding(true);

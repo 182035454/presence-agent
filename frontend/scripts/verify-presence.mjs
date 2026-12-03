@@ -1,19 +1,20 @@
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { runInNewContext } from "node:vm";
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { MMDPhysics } from "three/examples/jsm/animation/MMDPhysics.js";
-import { TGALoader } from "three/examples/jsm/loaders/TGALoader.js";
 import { VRMAnimationLoaderPlugin } from "@pixiv/three-vrm-animation";
 import { HeldObject, cropJpeg, gazePoint, nearFace } from "../src/vision/heldObject.ts";
 import { applyIdleArms, framePortrait, loadAvatar, relaxArms } from "../src/vrm/avatarRig.ts";
 import { createMmdAnimationClip, VrmaPlayer } from "../src/vrm/vrmaPlayer.ts";
+import { selectPortraitBodies } from "../src/vrm/pmxPhysicsProfile.ts";
 import { IdleBehavior } from "../src/vrm/idleBehavior.ts";
 import { HoldSpeech } from "../src/audio/HoldSpeech.ts";
 import { PcmPlayer } from "../src/audio/PcmPlayer.ts";
+import { TurnPerformance } from "../src/audio/turnPerformance.ts";
+import { MicroActing } from "../src/vrm/microActing.ts";
+import { VRM_MOUTH, PMX_MOUTH } from "../src/audio/lipSyncEngine.ts";
 import { summarizeCutLatencies } from "../src/audio/cutMetrics.ts";
 import { applyGazeCalibration, isValidCalibration, mirrorCalibration } from "../src/vision/gazeCalibration.ts";
 import { isValidPmxHeader, probeLocalPmx } from "../src/vision/pmxProbe.ts";
@@ -25,7 +26,10 @@ import {
   shouldDemoteController,
 } from "../src/control/tabControlToken.ts";
 
-const hasLocalLiliPmx = existsSync(new URL("../public/mmd/model.pmx", import.meta.url));
+import {
+  clipNames, vrmaFile, hasLocalLiliPmx, loadLili, loadBundledPlayer,
+  serveAmmo, stubVrmTextures, nativeCounts,
+} from "./pmx-node-fixture.mjs";
 
 test("安静时先移一下视线，5 秒开始小动作，12 秒进入深度待机", () => {
   const idle = new IdleBehavior();
@@ -192,13 +196,6 @@ test("真实 PMX 字节经过 Three MMDLoader，骨骼、垂手、表情和镜�
   assert.ok(camera.position.y < portrait.head.y && camera.position.z > 0 && camera.far > camera.position.z);
 });
 
-function stubVrmTextures(t) {
-  globalThis.ProgressEvent ??= class extends Event {};
-  globalThis.self = globalThis;
-  globalThis.createImageBitmap = async () => ({ width: 1, height: 1, close() {} });
-  t.after(() => { delete globalThis.createImageBitmap; delete globalThis.self; });
-}
-
 test("仓库自带的 VRM 1.0 经真实加载器解析、取景和更新骨架（不渲染贴图）", async t => {
   stubVrmTextures(t);
   const file = await readFile(new URL("../public/avatar.vrm", import.meta.url));
@@ -207,6 +204,16 @@ test("仓库自带的 VRM 1.0 经真实加载器解析、取景和更新骨架�
   const url = `data:model/gltf-binary;base64,${file.toString("base64")}`;
   const avatar = await loadAvatar({ url, name: "Seed-san", format: "vrm" }, new THREE.Object3D());
   relaxArms(avatar);
+  assert.equal(avatar.physicsStats, undefined);
+  const faceManager = avatar.vrm.expressionManager;
+  const neutral = { aa: 0, ih: 0, ou: 0, ee: 0, oh: 0, energy: 0.8, closed: 0, activeEpoch: 1, activeTurnId: 1 };
+  for (const vowel of Object.values(VRM_MOUTH)) {
+    avatar.express({ ...neutral, [vowel]: 0.4 }, 0, 0);
+    avatar.update(1 / 60);
+    const expression = faceManager.getExpression(vowel);
+    assert.equal(expression.weight, 0.4);
+    assert.ok(expression.binds.some(bind => bind.primitives?.some(mesh => mesh.morphTargetInfluences[bind.index] > 0.01)), vowel);
+  }
   assert.ok(avatar.bones.leftShoulder && avatar.bones.rightShoulder);
   checkIdleReach(avatar);
   avatar.express(0.5, 1, 0.12);
@@ -222,36 +229,17 @@ test("仓库自带的 VRM 1.0 经真实加载器解析、取景和更新骨架�
   assert.ok(before.angleTo(arm.quaternion) > 0.01);
 });
 
-const clipNames = ["idle_loop", "Thinking", "LookAround", "Relax", "Sleepy", "Blush"];
-const vrmaFile = name => readFile(new URL(`../public/animations/${name}.vrma`, import.meta.url));
-
-async function loadBundledPlayer(t, target) {
-  const urls = new Map();
-  for (const name of clipNames) {
-    const file = await vrmaFile(name);
-    urls.set(`/animations/${name}.vrma`, `data:model/gltf-binary;base64,${file.toString("base64")}`);
-  }
-  t.mock.method(THREE.DefaultLoadingManager, "resolveURL", url => urls.get(url) ?? url);
-  const player = VrmaPlayer.load(target);
-  t.after(() => player.dispose());
-  await t.waitFor(() => assert.equal(player.mixer.stats.actions.total, clipNames.length), { timeout: 5000 });
-  return player;
-}
-
-async function loadLili(t) {
-  globalThis.ProgressEvent ??= class extends Event {};
-  for (const loader of [THREE.TextureLoader, TGALoader]) {
-    t.mock.method(loader.prototype, "load", () => new THREE.Texture());
-  }
-  const file = await readFile(new URL("../public/mmd/model.pmx", import.meta.url));
-  const url = URL.createObjectURL(new Blob([file]));
-  t.after(() => URL.revokeObjectURL(url));
-  return loadAvatar({ url, name: "鸣潮 · 莉莉", format: "pmx" }, new THREE.Object3D());
-}
-
 test("莉莉原版 PMX 绑定六段动捕，待机时双臂垂在躯干外，互动当帧打断托腮", { skip: !hasLocalLiliPmx }, async t => {
   const rig = await loadLili(t);
   const mesh = rig.root, { skeleton } = mesh;
+  const vowels = { aa: 0.1, ih: 0.2, ou: 0.3, ee: 0.15, oh: 0.25, energy: 1, closed: 0, activeEpoch: 1, activeTurnId: 1 };
+  rig.express(vowels, 0.25, 0);
+  for (const [key, name] of Object.entries(PMX_MOUTH)) {
+    assert.equal(mesh.morphTargetInfluences[mesh.morphTargetDictionary[name]], vowels[key], name);
+  }
+  rig.express(0.5, 0, 0);
+  assert.equal(mesh.morphTargetInfluences[mesh.morphTargetDictionary["あ"]], 0.5);
+  assert.equal(mesh.morphTargetInfluences[mesh.morphTargetDictionary["お"]], 0);
   const bone = name => skeleton.getBoneByName(name);
   const position = name => bone(name).getWorldPosition(new THREE.Vector3());
   const feet = ["左足首", "右足首"].map(position);
@@ -315,36 +303,12 @@ test("莉莉原版 PMX 绑定六段动捕，待机时双臂垂在躯干外，互
   assert.deepEqual(["左足首", "右足首"].map(position), feet);
 });
 
-async function serveAmmo(t, wasmBytes) {
-  const libs = new URL("../public/libs/", import.meta.url);
-  const glue = await readFile(new URL("ammo.wasm.js", libs), "utf8");
-  const requests = [];
-  const fetchAsset = globalThis.fetch;
-  t.mock.method(globalThis, "fetch", async (path, options) => {
-    if (path !== "/libs/ammo.wasm.wasm") return fetchAsset(path, options);
-    requests.push(path);
-    const bytes = wasmBytes ?? await readFile(new URL("ammo.wasm.wasm", libs));
-    return new Response(bytes, { headers: { "Content-Type": "application/wasm" } });
-  });
-  globalThis.window = globalThis;
-  globalThis.document = {
-    createElement: () => ({}),
-    head: { appendChild(script) {
-      requests.push(script.src);
-      globalThis.Ammo = runInNewContext(glue + "\nAmmo", {
-        window: {}, document: { currentScript: { src: script.src } }, console, WebAssembly, fetch,
-      });
-      script.onload();
-    } },
-  };
-  t.after(() => { delete globalThis.window; delete globalThis.document; delete globalThis.Ammo; });
-  return requests;
-}
-
 test("WASM 文件损坏时莉莉仍能加载并播放待机", { skip: !hasLocalLiliPmx }, async t => {
-  await serveAmmo(t, new Uint8Array([0]));
+  const requests = await serveAmmo(t, new Uint8Array([0]));
   const rig = await loadLili(t);
   t.after(() => rig.dispose());
+  assert.deepEqual(requests, ["/libs/ammo.wasm.js", "/libs/ammo.wasm.wasm"]);
+  assert.equal(rig.physicsStats.profile, "off");
   const arm = rig.bones.rightUpperArm, rest = arm.quaternion.clone();
   const player = await loadBundledPlayer(t, rig.root);
   player.update(1, true);
@@ -352,43 +316,161 @@ test("WASM 文件损坏时莉莉仍能加载并播放待机", { skip: !hasLocalL
   assert.ok(rest.angleTo(arm.quaternion) > 0.1);
 });
 
-test("莉莉的刚体跟随当帧动捕和转头，头发、纱、袖和裙摆由真实 Ammo WASM 驱动", { skip: !hasLocalLiliPmx }, async t => {
+test("PMX 关闭物理不请求 Ammo，原版模型仍可播放待机", { skip: !hasLocalLiliPmx }, async t => {
   const requests = await serveAmmo(t);
-  let physics;
-  const step = MMDPhysics.prototype.update;
-  t.mock.method(MMDPhysics.prototype, "update", function (dt) {
-    physics = this;
-    assert.ok(dt <= 1 / 30);
-    return step.call(this, dt);
+  const rig = await loadLili(t, "off");
+  t.after(() => rig.dispose());
+  const { totalRigidBodies, totalConstraints, ...off } = rig.physicsStats;
+  assert.equal(totalRigidBodies, rig.root.geometry.userData.MMD.rigidBodies.length);
+  assert.equal(totalConstraints, rig.root.geometry.userData.MMD.constraints.length);
+  assert.deepEqual(off, { profile: "off", activeRigidBodies: 0, dynamicRigidBodies: 0, activeConstraints: 0 });
+  const rest = rig.bones.rightUpperArm.quaternion.clone();
+  const player = await loadBundledPlayer(t, rig.root);
+  assert.equal(player.update(1, true).state, "idle_loop");
+  rig.update(1 / 60);
+  assert.ok(rest.angleTo(rig.bones.rightUpperArm.quaternion) > 0.1);
+  assert.deepEqual(requests, []);
+});
+
+test("近景裁剪用绑定位置和约束连通性，保留腕部挂件，丢弃悬空链并重排约束索引", () => {
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute("position", new THREE.Float32BufferAttribute([0, 0, 0, 0, 20, 0], 3));
+  const mesh = new THREE.SkinnedMesh(geometry), bones = [];
+  function bone(name, parent, y) {
+    const b = new THREE.Bone();
+    b.name = name; b.position.y = y; parent.add(b); bones.push(b); return b;
+  }
+  const root = bone("base", mesh, 0), head = bone("head", root, 17);
+  bone("A", head, -1); bone("B", root, 15); bone("C", root, 14.9); bone("D", head, -13);
+  const hand = bone("leftHand", root, 10);
+  bone("E", hand, -0.5);
+  mesh.updateMatrixWorld(true); mesh.bind(new THREE.Skeleton(bones));
+  const rigidBodies = [3, 2, 1, 4, 5, 7, 6].map(boneIndex => ({ boneIndex,
+    type: [1, 6].includes(boneIndex) ? 0 : 1, position: [0, 0, 0] }));
+  const constraints = [[0, 3], [2, 1], [1, 4], [4, 3], [5, 6], [1, 1], [2, 99]]
+    .map(([rigidBodyIndex1, rigidBodyIndex2]) => ({ rigidBodyIndex1, rigidBodyIndex2 }));
+  const source = { rigidBodies, constraints }, original = structuredClone(source);
+  head.position.y -= 8; mesh.scale.setScalar(0.1); mesh.updateMatrixWorld(true);
+  const plan = selectPortraitBodies(mesh, source);
+  assert.deepEqual(plan.rigidBodies.map(b => b.boneIndex), [2, 1, 7, 6]);
+  assert.deepEqual(plan.constraints.map(c => [c.rigidBodyIndex1, c.rigidBodyIndex2]), [[1, 0], [2, 3]]);
+  assert.deepEqual(source, original);
+  mesh.geometry.dispose(); mesh.material.dispose(); mesh.skeleton.dispose();
+});
+
+function assertBodyPose(item, type = 0) {
+  assert.equal(item.params.type, type);
+  const { body, bone, params } = item, transform = body.getCenterOfMassTransform();
+  const p = transform.getOrigin(), q = transform.getRotation();
+  const position = bone.localToWorld(new THREE.Vector3(...params.position));
+  const rotation = bone.getWorldQuaternion(new THREE.Quaternion())
+    .multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(...params.rotation)));
+  assert.ok(position.distanceTo(new THREE.Vector3(p.x(), p.y(), p.z())) < 1e-4, params.name);
+  assert.ok(rotation.angleTo(new THREE.Quaternion(q.x(), q.y(), q.z(), q.w()).normalize()) < 1e-4, params.name);
+}
+
+function checkContacts(physics, contacts, height) {
+  const d = physics.world.getDispatcher(), bodies = new Map(physics.bodies.map(b => [Ammo.getPointer(b.body), b.params]));
+  for (let i = 0; i < d.getNumManifolds(); i++) {
+    const m = d.getManifoldByIndexInternal(i), a = bodies.get(Ammo.getPointer(m.getBody0())), b = bodies.get(Ammo.getPointer(m.getBody1()));
+    if (!m.getNumContacts() || !a || !b || (a.type === 0) === (b.type === 0)) continue;
+    const [anchor, cloth] = a.type === 0 ? [a, b] : [b, a];
+    if (!/Hair|头纱/.test(cloth.name)) continue;
+    const region = /頭|首/.test(anchor.name) ? "head" : /胸|上半身/.test(anchor.name) ? "torso" : null;
+    if (!region) continue;
+    contacts.add(region);
+    for (let j = 0; j < m.getNumContacts(); j++) {
+      assert.ok(m.getContactPoint(j).getDistance() > -height * 0.01, `${anchor.name}/${cloth.name} 深度穿透`);
+    }
+  }
+}
+
+test("莉莉真实 Ammo 物理分档，近景保留头发头纱袖口，全量保留裙摆，销毁后无原生对象", { skip: !hasLocalLiliPmx }, async t => {
+  const requests = await serveAmmo(t);
+  for (const profile of ["portrait", "full"]) await t.test(profile, async t => {
+    let physics, updates = 0;
+    const step = MMDPhysics.prototype.update;
+    t.mock.method(MMDPhysics.prototype, "update", function (dt) {
+      physics = this; updates++;
+      assert.ok(dt <= 1 / 30); return step.call(this, dt);
+    });
+    // Omit the override here to exercise the actual stage default.
+    const rig = await loadLili(t, profile === "full" ? profile : undefined);
+    t.after(() => rig.dispose());
+    relaxArms(rig);
+    const mesh = rig.root, player = await loadBundledPlayer(t, mesh), mmd = mesh.geometry.userData.MMD, stats = rig.physicsStats;
+    assert.equal(stats.profile, profile);
+    const { height } = framePortrait(rig, new THREE.PerspectiveCamera(28, 1.6));
+    const cloth = ["Bone_Hair013_L", "头纱_10_3", "左袖AA_0_3", "スカート_0_10"].map(name => {
+      const b = mesh.skeleton.getBoneByName(name);
+      return { b, bind: b.quaternion.clone(), previous: b.quaternion.clone(), pos: b.position.clone(), maxStep: 0, swing: 0, path: 0 };
+    });
+    const skirt = mmd.rigidBodies.filter(p => /^スカート_/.test(p.name)).map(p => {
+      const bone = mesh.skeleton.bones[p.boneIndex]; return [bone, bone.position.clone(), bone.quaternion.clone()];
+    });
+    const contacts = new Set();
+    for (let i = 0; i < (profile === "portrait" ? 300 : 75); i++) {
+      player.update(1 / 60, true);
+      rig.bones.head.rotation.y = i < 30 ? 0.25 : 0.25 * Math.cos((i - 30) * 0.035);
+      rig.update(i === 0 ? 0.2 : 1 / 60);
+      for (const v of cloth) {
+        v.swing = Math.max(v.swing, v.b.quaternion.angleTo(v.bind));
+        if (i >= 15) {
+          const angle = v.b.quaternion.angleTo(v.previous);
+          v.maxStep = Math.max(v.maxStep, angle); v.path += angle;
+          assert.ok(v.pos.distanceTo(v.b.position) < height * 0.05, v.b.name);
+        }
+        v.previous.copy(v.b.quaternion);
+      }
+      if (i > 0 && i % 15 === 0) {
+        for (const name of ["頭", "首", "上半身1", "左肩", "左腕", "右ひじ"]) {
+          assertBodyPose(physics.bodies.find(b => b.params.name === name));
+        }
+        if (profile === "portrait") {
+          for (const { b } of cloth.slice(0, 3)) assertBodyPose(physics.bodies.find(item => item.bone === b), 1);
+          checkContacts(physics, contacts, height);
+        }
+      }
+    }
+    assert.equal(stats.totalRigidBodies, mmd.rigidBodies.length);
+    assert.equal(stats.totalConstraints, mmd.constraints.length);
+    assert.equal(stats.dynamicRigidBodies, physics.bodies.filter(b => b.params.type > 0).length);
+    assert.equal(stats.activeRigidBodies, physics.bodies.length);
+    assert.equal(stats.activeConstraints, physics.constraints.length);
+    assert.deepEqual(nativeCounts(Ammo), [1, stats.activeRigidBodies, stats.activeConstraints, stats.activeRigidBodies]);
+    const activeBones = new Set(physics.bodies.map(b => b.bone));
+    for (const v of cloth.slice(0, profile === "portrait" ? 3 : 4)) {
+      assert.ok(activeBones.has(v.b) && v.swing > 0.005 && v.path > 0.02, v.b.name);
+      if (profile === "portrait") assert.ok(v.maxStep < 0.35, `${v.b.name} 单帧跳动 ${v.maxStep}`);
+    }
+    const dispatcher = physics.world.getDispatcher();
+    assert.ok(Array.from({ length: dispatcher.getNumManifolds() }, (_, i) => dispatcher.getManifoldByIndexInternal(i))
+      .some(m => m.getNumContacts() > 0));
+    if (profile === "full") {
+      assert.equal(stats.activeRigidBodies, stats.totalRigidBodies);
+      assert.equal(stats.activeConstraints, stats.totalConstraints);
+      assert.equal(physics.world.getSolverInfo().get_m_numIterations(), 24);
+    } else {
+      assert.ok(stats.dynamicRigidBodies < mmd.rigidBodies.filter(b => b.type > 0).length / 2);
+      assert.ok(stats.activeConstraints < stats.totalConstraints / 2);
+      assert.deepEqual(contacts, new Set(["head", "torso"]));
+      assert.ok(skirt.length > 100);
+      for (const [b, p, q] of skirt) {
+        assert.ok(!activeBones.has(b) && p.equals(b.position) && q.equals(b.quaternion), b.name);
+        assert.ok(b.matrixWorld.elements.every(Number.isFinite), b.name);
+      }
+      // At 120 Hz anchors follow every pose, but the world advances only at its fixed rate.
+      const start = updates;
+      for (let i = 0; i < 120; i++) {
+        player.update(1 / 120, true); rig.bones.head.rotation.y = 0.2 * Math.sin(i * 0.03);
+        rig.update(1 / 120); assertBodyPose(physics.bodies.find(b => b.params.name === "頭"));
+      }
+      assert.equal(updates - start, 60);
+    }
+    rig.dispose();
+    assert.deepEqual(nativeCounts(Ammo), [0, 0, 0, 0]);
   });
-  const rig = await loadLili(t);
-  relaxArms(rig);
-  const mesh = rig.root, player = await loadBundledPlayer(t, mesh);
-  const cloth = ["Bone_Hair013_L", "头纱_10_3", "左袖AA_0_3", "スカート_0_10"].map(name => mesh.skeleton.getBoneByName(name));
-  const bind = cloth.map(bone => bone.quaternion.clone());
-  for (let i = 0; i < 30; i++) {
-    player.update(1 / 60, true);
-    rig.bones.head.rotation.y = 0.25;
-    rig.update(i === 0 ? 0.2 : 1 / 60);
-  }
   assert.deepEqual(requests, ["/libs/ammo.wasm.js", "/libs/ammo.wasm.wasm"]);
-  const mmd = mesh.geometry.userData.MMD;
-  assert.equal(physics.bodies.length, mmd.rigidBodies.length);
-  assert.equal(physics.constraints.length, mmd.constraints.length);
-  const dispatcher = physics.world.getDispatcher();
-  const manifolds = Array.from({ length: dispatcher.getNumManifolds() }, (_, i) => dispatcher.getManifoldByIndexInternal(i));
-  assert.ok(manifolds.some(pair => pair.getNumContacts() > 0));
-  for (const [i, bone] of cloth.entries()) assert.ok(bone.quaternion.angleTo(bind[i]) > 0.005, bone.name);
-  for (const name of ["頭", "左腕", "右ひじ"]) {
-    const { body, bone, params } = physics.bodies.find(b => b.params.name === name);
-    const origin = body.getCenterOfMassTransform().getOrigin();
-    const expected = bone.localToWorld(new THREE.Vector3(...params.position));
-    assert.ok(expected.distanceTo(new THREE.Vector3(origin.x(), origin.y(), origin.z())) < 1e-4, name);
-  }
-  rig.dispose();
-  for (const type of ["btDiscreteDynamicsWorld", "btRigidBody", "btGeneric6DofSpringConstraint", "btRigidBodyConstructionInfo"]) {
-    assert.equal(Object.keys(Ammo.getCache(Ammo[type])).length, 0, type);
-  }
 });
 
 test("动捕淡入途中唤醒保留当前权重，自主动作之间留出喘息时间且不连播同一动作", () => {
@@ -549,18 +631,28 @@ test("本地 PMX 探针拒绝 SPA 200 text/html 回退页，只放行合法 PMX 
   assert.equal(await probeLocalPmx("/mmd/model.pmx", validPmxFetch), true);
 });
 
+class TestPlaybackClock {
+  state = "running";
+  currentTime = 0;
+  sampleRate = 48000;
+  outputLatency = 0.04;
+  baseLatency = 0.09;
+  sources = [];
+  createAnalyser() { return { fftSize: 256, frequencyBinCount: 128, connect() {}, getByteTimeDomainData() {} }; }
+  createGain() { return { gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {}, cancelScheduledValues() {} }, connect() {}, disconnect() {} }; }
+  createBuffer(ch, len, rate) { return { duration: len / rate, copyToChannel() {} }; }
+  createBufferSource() {
+    const node = { buffer: null, startAt: 0, stopped: false, connect() {}, start(time) { this.startAt = time; },
+      stop() { this.stopped = true; }, addEventListener() {} };
+    this.sources.push(node);
+    return node;
+  }
+  async close() {}
+}
+
 test("PcmPlayer 停轮后保留作废 turn 下界，拦截迟到旧轮 segment/chunk 并放行新轮", async () => {
   const prevAudioCtx = globalThis.AudioContext;
-  class TinyCtx {
-    state = "running";
-    currentTime = 0;
-    createAnalyser() { return { fftSize: 256, frequencyBinCount: 128, connect() {}, getByteTimeDomainData() {} }; }
-    createGain() { return { gain: { value: 1, setValueAtTime() {}, linearRampToValueAtTime() {}, cancelScheduledValues() {} }, connect() {}, disconnect() {} }; }
-    createBuffer(ch, len, rate) { return { duration: len / rate, copyToChannel() {} }; }
-    createBufferSource() { return { buffer: null, onended: null, connect() {}, start() {}, stop() {}, addEventListener() {} }; }
-    async close() {}
-  }
-  globalThis.AudioContext = TinyCtx;
+  globalThis.AudioContext = TestPlaybackClock;
   try {
     const player = new PcmPlayer();
     const pcmChunk = Buffer.from(new Int16Array(480).buffer).toString("base64");
@@ -667,4 +759,115 @@ test("同浏览器双页隔离 sessionStorage：新页 B 不认领不挤占在�
     shouldDemoteController({ prevIsController: false, nextIsController: false, nextMode: "public" }),
     false
   );
+});
+
+function playbackClock(t) {
+  const ctx = new TestPlaybackClock(), previous = globalThis.AudioContext;
+  globalThis.AudioContext = class { constructor() { return ctx; } };
+  t.after(() => { globalThis.AudioContext = previous; });
+  return ctx;
+}
+
+function vowelPcm(rate, seconds, f1, f2) {
+  const pcm = Int16Array.from({ length: Math.round(rate * seconds) }, (_, i) =>
+    Math.round(10000 * Math.sin(2 * Math.PI * f1 * i / rate) + 6500 * Math.sin(2 * Math.PI * f2 * i / rate)));
+  return Buffer.from(pcm.buffer).toString("base64");
+}
+const mouthSilent = frame => Object.keys(VRM_MOUTH).every(k => frame[k] === 0) && frame.energy === 0;
+
+test("PCM16 以 24/32 kHz 入队，在实际输出样本处切换五元音并冲刷不足一帧的段尾", t => {
+  const ctx = playbackClock(t), player = new PcmPlayer();
+  t.after(() => player.dispose());
+  const formants = [[790,1260],[300,2350],[310,820],[490,2020],[510,1030]];
+  for (const [idx, rate] of [24000, 32000].entries()) {
+    const turn = idx + 1;
+    ctx.currentTime = 3 * turn;
+    assert.ok(player.beginSegment(1, turn, 1, "啊咿呜诶哦"));
+    for (const pair of formants) player.enqueuePcmBase64(1, turn, 1, vowelPcm(rate, 0.12, ...pair), rate);
+    player.markSegmentEnd(1, turn, 1);
+    assert.ok(mouthSilent(player.getMouthFrame()));
+    const start = ctx.sources.at(-5).startAt;
+    for (const [i, vowel] of Object.keys(VRM_MOUTH).entries()) {
+      ctx.currentTime = start + ctx.outputLatency + 0.12 * i + 0.08;
+      const frame = player.getMouthFrame();
+      assert.equal(frame.activeTurnId, turn);
+      assert.ok(frame[vowel] > 0.45, vowel);
+    }
+    player.stopTurn(turn);
+    assert.ok(mouthSilent(player.getMouthFrame()));
+  }
+  player.beginSegment(1, 3, 1, "啊");
+  player.enqueuePcmBase64(1, 3, 1, vowelPcm(24000, 0.012, ...formants[0]), 24000);
+  ctx.outputLatency = undefined;
+  ctx.currentTime = ctx.sources.at(-1).startAt + ctx.baseLatency + 0.006;
+  assert.ok(mouthSilent(player.getMouthFrame()));
+  player.markSegmentEnd(1, 3, 1);
+  assert.ok(player.getMouthFrame().aa > 0.1);
+  player.instantPrivacyCutoff();
+  assert.ok(mouthSilent(player.getMouthFrame()));
+  assert.equal(player.enqueuePcmBase64(1, 3, 1, "AAA="), false);
+});
+
+test("手动抢话同步停声、闭嘴和清字幕，手势在 140 ms 内收回，旧回执不影响新轮", t => {
+  const ctx = playbackClock(t), sent = [];
+  t.mock.method(performance, "now", () => 1000 * ctx.currentTime);
+  let caption = "";
+  const player = new PcmPlayer(undefined, (epoch, turn, segment, start) => {
+    caption = "请注意重点！";
+    track.phrase({ mode_epoch: epoch, turn_id: turn }, "private", caption, start);
+  });
+  const track = new TurnPerformance(() => player, event => { caption = ""; sent.push(event); });
+  const actor = new MicroActing("pmx");
+  track.bind(actor);
+  t.after(() => player.dispose());
+  track.waitForSpeech();
+  assert.equal(track.sample(actor, {}).state, "think");
+  const speak = (epoch, turn) => {
+    assert.ok(player.beginSegment(epoch, turn, 1, "请注意重点！"));
+    player.enqueuePcmBase64(epoch, turn, 1, vowelPcm(24000, 0.8, 790, 1260));
+  };
+  speak(1, 4);
+  assert.equal(track.sample(actor, {}).state, "think");
+  ctx.currentTime = ctx.sources.at(-1).startAt + ctx.outputLatency + 0.01;
+  assert.notEqual(track.sample(actor, {}).state, "think");
+  ctx.currentTime = ctx.sources.at(-1).startAt + ctx.outputLatency + 0.33;
+  assert.ok(track.sample(actor, {}).upperBody.rightElbowFlex > 0.05);
+  assert.ok(player.getMouthFrame().aa > 0.4);
+  track.manualInterrupt(1);
+  assert.ok(ctx.sources.at(-1).stopped && !player.isPlaying && mouthSilent(player.getMouthFrame()));
+  assert.equal(caption, "");
+  assert.equal(track.sample(actor, {}).state, "interrupt_recoil");
+  ctx.currentTime += 0.141;
+  assert.equal(track.sample(actor, {}).upperBody.rightElbowFlex, 0);
+  track.manualInterrupt(1);
+  assert.deepEqual(sent, [{ type: "turn.interrupt", mode_epoch: 1, turn_id: 4 }]);
+  assert.equal(player.beginSegment(1, 4, 2), false);
+  speak(1, 5);
+  ctx.sources.at(-1).onended();
+  track.endPhrase({ mode_epoch: 1, turn_id: 5 });
+  assert.ok(player.beginSegment(1, 5, 2, "新短句"));
+  player.enqueuePcmBase64(1, 5, 2, vowelPcm(24000, 0.8, 310, 820));
+  assert.equal(track.stopTurn({ mode_epoch: 1, turn_id: 4 }), false);
+  assert.equal(player.currentTurnId, 5);
+  assert.equal(track.stopTurn({ mode_epoch: 1, turn_id: 5 }), true);
+  assert.equal(sent.length, 1);
+  speak(1, 6);
+  track.cancel(1);
+  player.syncEpoch(2);
+  assert.ok(!player.isPlaying && mouthSilent(player.getMouthFrame()));
+  track.phrase({ mode_epoch: 1, turn_id: 6 }, "private", "迟到", 2);
+  assert.equal(track.sample(actor, {}).activeGesture, null);
+});
+
+test("私聊按住说话只启动设备端识别", () => {
+  const recording = new HoldSpeech(), errors = [];
+  let starts = 0;
+  class Remote { start() { starts++; } abort() {} }
+  class Local extends Remote { processLocally = false; start() { assert.ok(this.processLocally); starts++; } }
+  assert.equal(recording.start(Remote, assert.fail, e => errors.push(e), undefined, true), false);
+  assert.equal(starts, 0);
+  assert.equal(errors.length, 1);
+  assert.ok(recording.start(Local, assert.fail, assert.fail, undefined, true));
+  assert.equal(starts, 1);
+  recording.cancel();
 });

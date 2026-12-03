@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { summarizeCutLatencies } from "./audio/cutMetrics";
 import { PcmPlayer } from "./audio/PcmPlayer";
+import { TurnPerformance } from "./audio/turnPerformance";
 import { useHoldSpeech } from "./audio/useHoldSpeech";
 import { ChatBubble, GazeTarget, Mode, ModeStateSnapshot } from "./types";
 import {
@@ -67,6 +68,7 @@ export default function App() {
   const [liveSubtitle, setLiveSubtitle] = useState<string>("");
   const [turnError, setTurnError] = useState<string>("");
   const [audioBlocked, setAudioBlocked] = useState<boolean>(false);
+  const [speaking, setSpeaking] = useState(false);
   const [input, setInput] = useState<string>("");
   const [inspectOpen, setInspectOpen] = useState<boolean>(false);
   const [hasLocalMmd, setHasLocalMmd] = useState<boolean>(false);
@@ -101,13 +103,33 @@ export default function App() {
     return true;
   }, []);
 
-  const purgePrivateUi = useCallback(() => {
+  const clearPlaybackUi = useCallback(() => {
     pendingSegmentsRef.current.clear();
-    setMessages((prev) => prev.filter((m) => m.mode === "public"));
     setLiveSubtitle("");
+    setSpeaking(false);
+  }, []);
+  const [performanceTrack] = useState(() => new TurnPerformance(() => playerRef.current, event => {
+    minAcceptedTurnIdRef.current = Math.max(minAcceptedTurnIdRef.current, event.turn_id);
+    clearPlaybackUi();
+    send({ ...event });
+  }));
+  const interrupt = useCallback(() => {
+    if (isControllerRef.current) performanceTrack.manualInterrupt(epochRef.current);
+  }, [performanceTrack]);
+  useEffect(() => {
+    const keydown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.repeat && !event.isComposing) interrupt();
+    };
+    window.addEventListener("keydown", keydown);
+    return () => window.removeEventListener("keydown", keydown);
+  }, [interrupt]);
+
+  const purgePrivateUi = useCallback(() => {
+    clearPlaybackUi();
+    setMessages((prev) => prev.filter((m) => m.mode === "public"));
     setInput("");
     setTurnError("");
-  }, []);
+  }, [clearPlaybackUi]);
 
   const sendText = useCallback((value: string, epoch: number) => {
     const text = value.trim();
@@ -124,18 +146,26 @@ export default function App() {
       lastKnownTurnIdRef.current,
       playerRef.current?.currentTurnId ?? 0
     );
+    interrupt();
     minAcceptedTurnIdRef.current = invalidatedFloor;
+    performanceTrack.cancel();
     playerRef.current?.stopActive(invalidatedFloor);
-    pendingSegmentsRef.current.clear();
-    setLiveSubtitle("");
+    clearPlaybackUi();
     playerRef.current?.unlock();
     if (!send({ type: "user.message", text, mode_epoch: epoch })) return false;
+    performanceTrack.waitForSpeech();
     const mode = modeRef.current;
     setMessages((prev) => [...prev, { id: crypto.randomUUID(), role: "user", text, mode }]);
     return true;
-  }, [send]);
+  }, [send, clearPlaybackUi, interrupt, performanceTrack]);
 
   const speech = useHoldSpeech(sendText);
+  const startSpeech = () => {
+    if (modeRef.current === "private" && !isControllerRef.current) return;
+    interrupt();
+    performanceTrack.listen();
+    speech.start(epochRef.current, modeRef.current === "private");
+  };
   useLayoutEffect(() => {
     holdingSpeech.current = speech.holding;
     if (speech.holding) interactionTick.current++;
@@ -146,13 +176,12 @@ export default function App() {
     const obs = observation.current;
     if (!obs) return;
     observation.current = null;
-    if (obs.turnId !== undefined) {
-      playerRef.current?.stopTurn(obs.turnId);
-      setLiveSubtitle("");
+    if (obs.turnId !== undefined && performanceTrack.stopTurn({ mode_epoch: obs.epoch, turn_id: obs.turnId })) {
+      clearPlaybackUi();
     }
     send({ type: "obs.end", mode_epoch: obs.epoch, obs_id: obs.id });
     gazeRef.current = { x: 0, y: 0, leanIn: 0, glanceMode: "user" };
-  }, [send]);
+  }, [send, performanceTrack, clearPlaybackUi]);
 
   const beginObject = useCallback((label: string, jpeg: string) => {
     if (modeRef.current !== "private") return;
@@ -172,6 +201,7 @@ export default function App() {
     modeRef.current = "public";
     epochRef.current = epoch + 1;
     cancelSpeech();
+    performanceTrack.cancel(epoch);
     const cut = playerRef.current?.instantPrivacyCutoff() ?? {
       safetyRev: 1,
       turnId: 0,
@@ -200,7 +230,7 @@ export default function App() {
     endObject();
     const calibrated = applyGazeCalibration(bystanderX, 0.05, calibrationRef.current);
     gazeRef.current = { x: calibrated.x, y: 0.05, leanIn: 0, glanceMode: "bystander" };
-  }, [cancelSpeech, endObject, purgePrivateUi, send]);
+  }, [cancelSpeech, endObject, purgePrivateUi, send, performanceTrack]);
 
   const { videoRef, state: faceState, objectVisible, enabled: cameraEnabled, startCamera, stopCamera } = useFacePresence({
     modeRef,
@@ -248,17 +278,23 @@ export default function App() {
         const seg = pendingSegmentsRef.current.get(key);
         if (!seg || ack.mode_epoch !== epochRef.current || seg.mode !== modeRef.current) return;
         pendingSegmentsRef.current.delete(key);
+        if (!player.isPlaying) {
+          performanceTrack.endPhrase(ack);
+          setSpeaking(false);
+        }
         setMessages((prev) =>
           prev.some((m) => m.id === key)
             ? prev
             : [...prev, { id: key, role: "assistant", text: seg.text, mode: seg.mode }]
         );
       },
-      (epoch, turnId, segmentId) => {
+      (epoch, turnId, segmentId, startTime) => {
         // Live subtitle tracks the currently speaking segment, without prematurely committing to chat log
         const key = `${epoch}-${turnId}-${segmentId}`;
         const seg = pendingSegmentsRef.current.get(key);
         if (!seg || epoch !== epochRef.current || seg.mode !== modeRef.current) return;
+        performanceTrack.phrase({ mode_epoch: epoch, turn_id: turnId }, seg.mode, seg.text, startTime);
+        setSpeaking(true);
         setLiveSubtitle(seg.text);
       },
       (blocked) => setAudioBlocked(blocked)
@@ -281,6 +317,7 @@ export default function App() {
       isControllerRef.current = false;
       cancelSpeech();
       endObject();
+      performanceTrack.cancel(epochRef.current);
       player.instantPrivacyCutoff();
       purgePrivateUi();
       setConnected(false);
@@ -299,6 +336,7 @@ export default function App() {
         if (shouldDemoteController({ prevIsController: prevIsCtrl, nextIsController: nextIsCtrl, nextMode: msg.mode })) {
           const floor = Math.max(minAcceptedTurnIdRef.current, lastKnownTurnIdRef.current, player.currentTurnId);
           minAcceptedTurnIdRef.current = floor;
+          performanceTrack.cancel();
           player.stopActive(floor);
           cancelSpeech();
           endObject();
@@ -312,6 +350,8 @@ export default function App() {
         interactionTick.current++;
         const modeChanged = modeRef.current !== msg.mode || epochRef.current !== msg.mode_epoch;
         if (modeChanged) {
+          performanceTrack.cancel(epochRef.current);
+          setSpeaking(false);
           cancelSpeech();
           endObject();
           pendingSegmentsRef.current.clear();
@@ -322,8 +362,6 @@ export default function App() {
             player.instantPrivacyCutoff();
             purgePrivateUi();
           }
-        } else if (msg.mode === "public") {
-          pendingSegmentsRef.current.clear();
         }
         modeRef.current = msg.mode;
         epochRef.current = msg.mode_epoch;
@@ -332,11 +370,19 @@ export default function App() {
         return;
       }
       if (msg.type === "control.denied") {
+        if (msg.action === "user.message") performanceTrack.listen();
         setTurnError(
           msg.reason === "controller_online"
             ? "已有在线主控标签页正在运行，当前标签页保持旁观状态。"
             : "当前标签页为非主控连接，仅支持观看公开对话或触发紧急避嫌切公开。"
         );
+        return;
+      }
+      if (msg.type === "turn.interrupted") {
+        if (msg.mode_epoch === epochRef.current && performanceTrack.stopTurn(msg)) {
+          minAcceptedTurnIdRef.current = Math.max(minAcceptedTurnIdRef.current, msg.turn_id);
+          clearPlaybackUi();
+        }
         return;
       }
       if (msg.type === "turn.error") {
@@ -351,9 +397,9 @@ export default function App() {
         }
         const floor = Math.max(minAcceptedTurnIdRef.current, errTurnId, activeTurnId);
         minAcceptedTurnIdRef.current = floor;
+        performanceTrack.cancel();
         player.stopActive(floor);
-        pendingSegmentsRef.current.clear();
-        setLiveSubtitle("");
+        clearPlaybackUi();
         setTurnError(`模型或语音调用失败：${msg.error}`);
         return;
       }
@@ -372,7 +418,7 @@ export default function App() {
           lastKnownTurnIdRef.current = msg.turn_id;
         }
         if (msg.obs_id && observation.current) observation.current.turnId = msg.turn_id;
-        const ok = player.beginSegment(msg.mode_epoch, msg.turn_id, msg.segment_id);
+        const ok = player.beginSegment(msg.mode_epoch, msg.turn_id, msg.segment_id, msg.text);
         if (!ok) return;
         const key = `${msg.mode_epoch}-${msg.turn_id}-${msg.segment_id}`;
         pendingSegmentsRef.current.set(key, { text: msg.text, mode: msg.mode });
@@ -402,10 +448,12 @@ export default function App() {
     return () => {
       ws.onclose = null;
       ws.onmessage = null;
+      performanceTrack.cancel();
       player.dispose();
+      playerRef.current = null;
       ws.close();
     };
-  }, [cancelSpeech, endObject, objectVisible, purgePrivateUi, send]);
+  }, [cancelSpeech, endObject, objectVisible, purgePrivateUi, send, performanceTrack, clearPlaybackUi]);
 
   const sendMessage = (textOverride?: string) => {
     if (sendText(textOverride ?? input, epochRef.current) && !textOverride) setInput("");
@@ -512,9 +560,9 @@ export default function App() {
 
   const readInteraction = useCallback(() => ({
     tick: interactionTick.current,
-    active: holdingSpeech.current || !!observation.current || modeRef.current === "public" || !!playerRef.current?.isPlaying,
-    mouth: playerRef.current?.getMouthAmplitude() ?? 0,
-  }), []);
+    active: performanceTrack.waiting || holdingSpeech.current || !!observation.current || modeRef.current === "public" || !!playerRef.current?.isPlaying,
+    mouth: playerRef.current?.getMouthFrame() ?? 0,
+  }), [performanceTrack]);
 
   const visibleMessages = messages.filter((m) =>
     snapshot.mode === "public" || !isController ? m.mode === "public" : true
@@ -548,6 +596,7 @@ export default function App() {
       <VrmStage
         gazeRef={gazeRef}
         readInteraction={readInteraction}
+        performanceTrack={performanceTrack}
         source={source}
       />
 
@@ -780,24 +829,25 @@ export default function App() {
         >
           <input
             value={input}
-            onChange={(e) => { interactionTick.current++; setInput(e.target.value); }}
-            onCompositionUpdate={() => { interactionTick.current++; }}
+            onChange={(e) => { performanceTrack.listen(); interactionTick.current++; setInput(e.target.value); }}
+            onCompositionUpdate={() => { performanceTrack.listen(); interactionTick.current++; }}
             placeholder={
               snapshot.mode === "private"
                 ? "私聊输入（按回车发送，播报中探头会立刻停声）..."
                 : "公开模式输入（私密记忆已隔离）..."
             }
           />
+          {speaking && isController && <button type="button" className="warn-btn" onClick={interrupt} title="Esc">打断</button>}
           <button
             type="button"
             className="hold-speech"
-            disabled={!speech.supported || !connected}
+            disabled={!speech.supported || !connected || (snapshot.mode === "private" && !isController)}
             aria-pressed={speech.holding}
-            title={speech.supported ? "按住录音，松开发送；切模式会丢弃录音" : "浏览器不支持语音识别，请使用文字"}
+            title={speech.supported ? (snapshot.mode === "private" ? "使用设备上的中文语音识别" : "按住录音，松开发送") : "浏览器不支持语音识别，请使用文字"}
             onPointerDown={(event) => {
               if (event.button === 0 && event.isPrimary) {
                 event.currentTarget.setPointerCapture(event.pointerId);
-                speech.start(epochRef.current);
+                startSpeech();
               }
             }}
             onPointerUp={speech.release}
@@ -805,7 +855,7 @@ export default function App() {
             onKeyDown={(event) => {
               if (event.key === " ") {
                 event.preventDefault();
-                if (!event.repeat) speech.start(epochRef.current);
+                if (!event.repeat) startSpeech();
               }
             }}
             onKeyUp={(event) => {

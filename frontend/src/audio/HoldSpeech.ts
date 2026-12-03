@@ -1,5 +1,5 @@
 interface Recognition {
-  lang: string; continuous: boolean; interimResults: boolean;
+  lang: string; continuous: boolean; interimResults: boolean; processLocally?: boolean;
   onresult: ((event: { results: ArrayLike<{ 0: { transcript: string }; isFinal: boolean }> }) => void) | null;
   onend: (() => void) | null;
   onerror: ((event: { error: string }) => void) | null;
@@ -19,10 +19,15 @@ export class HoldSpeech {
     Recognizer: Recognizer,
     send: (text: string) => void,
     fail: (reason: string) => void,
-    onEndedEarly?: () => void
+    onEndedEarly?: () => void,
+    localOnly = false
   ) {
     if (this.active) return false;
     const engine = new Recognizer();
+    if (localOnly) {
+      if (!("processLocally" in engine)) { fail("缺少本地中文识别，请使用文字"); return false; }
+      engine.processLocally = true;
+    }
     let released = false, ended = false, text = "";
     let releaseTimer: ReturnType<typeof setTimeout> | null = null;
     const clearTimer = () => {
