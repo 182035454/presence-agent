@@ -14,7 +14,9 @@ body {
 .app-shell {
   position: relative;
   display: grid;
-  grid-template: auto minmax(160px, 1fr) auto / minmax(0, 1fr);
+  --header-height: 54px;
+  --dock-height: clamp(160px, 25dvh, 224px);
+  grid-template: var(--header-height) minmax(120px, 1fr) var(--dock-height) / minmax(0, 1fr);
   overflow: auto;
   width: 100vw;
   height: 100vh;
@@ -68,6 +70,8 @@ body {
   align-items: center;
   gap: 8px;
   z-index: 10;
+  min-height: 0;
+  overflow-y: auto;
 }
 
 .pill-group,
@@ -156,6 +160,14 @@ button:hover,
   margin-bottom: 8px;
   line-height: 1.5;
 }
+
+.replay-notice { font-size: 12px; color: #ffdc90; }
+.inspect-panel h2 { font-size: 15px; margin-bottom: 10px; }
+.provider-health { margin-bottom: 12px; }
+.provider-health div { display: flex; justify-content: space-between; gap: 8px; padding-block: 3px; }
+.drawer-actions { display: flex; flex-wrap: wrap; gap: 5px; padding: 8px 0; margin-bottom: 6px; border: 0; }
+.drawer-actions legend { color: #bfcee4; }
+.drawer-actions button, .drawer-actions .file-btn { font-size: 12px; }
 
 .mini-btn {
   padding: 2px 8px;
@@ -284,18 +296,15 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
   padding: 10px 12px;
   backdrop-filter: blur(8px);
   z-index: 10;
-}
-
-.quick-actions {
+  min-height: 0;
   display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-bottom: 8px;
+  flex-direction: column;
+  overflow: auto;
 }
 
 .chat-log {
-  height: clamp(96px, 16vh, 148px);
-  height: clamp(96px, 16dvh, 148px);
+  flex: 1 1 0;
+  min-height: 0;
   overscroll-behavior: contain;
   overflow-y: auto;
   display: flex;
@@ -305,7 +314,8 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
   font-size: 13px;
 }
 
-.chat-log:empty { height: 0; margin: 0; }
+.conversation-status { min-height: 1.35em; font-size: 12px; line-height: 1.35; color: #b8c9de; }
+.conversation-status[role="alert"] { color: #ffc8af; }
 
 .bubble {
   flex: 0 0 auto;
@@ -357,12 +367,12 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 }
 
 @media (max-width: 1050px) {
+  .app-shell { --header-height: 82px; }
   .top-bar { flex-wrap: wrap; row-gap: 5px; }
 }
 @media (max-width: 650px) {
+  .app-shell { --header-height: 106px; --dock-height: clamp(164px, 28dvh, 210px); }
   .top-bar { margin: 6px 8px; }
   .chat-dock { width: calc(100% - 12px); padding: 8px; }
   .inspect-panel { top: auto; bottom: 6px; max-height: 40%; }
-  .quick-actions { gap: 4px; }
-  .quick-actions button { padding: 4px 7px; }
 }

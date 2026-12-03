@@ -310,12 +310,24 @@ class PresenceSession:
         """Pair the very first controller when no persistent pairing exists yet."""
         if self.controller_token_hash:
             return None
+        raw_token = self._issue_controller_token(conn_id)
+        self.log_event("control.paired", conn_id=conn_id)
+        return raw_token
+
+    def reclaim_controller(self, conn_id: str, active_connections: set[str]) -> str | None:
+        """Replace an offline pairing. No await separates the membership check and the rotation."""
+        if self.active_controller_conn_id in active_connections:
+            return None
+        raw_token = self._issue_controller_token(conn_id)
+        self.log_event("control.reclaimed", conn_id=conn_id)
+        return raw_token
+
+    def _issue_controller_token(self, conn_id: str | None) -> str:
         raw_token = f"ctl-{secrets.token_hex(16)}"
         token_hash = _hash_control_token(raw_token)
         self.private_memory.set_meta("controller_token_hash", token_hash)
         self.controller_token_hash = token_hash
         self.active_controller_conn_id = conn_id
-        self.log_event("control.paired", conn_id=conn_id)
         return raw_token
 
     def authenticate_controller(
@@ -355,16 +367,13 @@ class PresenceSession:
 
     def reset_controller_pairing(self, *, issue_token: bool = False) -> str | None:
         """Explicitly clear or rotate persisted controller pairing (local-only recovery)."""
-        self.active_controller_conn_id = None
         if issue_token:
-            raw_token = f"ctl-{secrets.token_hex(16)}"
-            token_hash = _hash_control_token(raw_token)
-            self.private_memory.set_meta("controller_token_hash", token_hash)
-            self.controller_token_hash = token_hash
+            raw_token = self._issue_controller_token(None)
             self.log_event("control.rotated")
             return raw_token
         self.private_memory.set_meta("controller_token_hash", None)
         self.controller_token_hash = None
+        self.active_controller_conn_id = None
         self.log_event("control.reset")
         return None
 

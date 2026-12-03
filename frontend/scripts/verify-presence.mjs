@@ -962,19 +962,20 @@ test("私聊按住说话只启动设备端识别", () => {
   recording.cancel();
 });
 
-test("首音等待满三秒显示准备状态，首句、替换、未获轮次号时打断及跨 epoch 切换均取消旧提示", t => {
+test("模型静默超过四秒仍显示模型等待，替换、无轮次号打断及跨 epoch 切换均取消旧提示", t => {
   t.mock.timers.enable({apis:["setTimeout"]});
   const states=[], wait=new FirstSpeechWait(phase=>states.push(phase));
   wait.start(1,3);t.mock.timers.tick(2999);assert.equal(states.at(-1),"thinking");
   wait.start(1,4);t.mock.timers.tick(1);assert.equal(states.at(-1),"thinking");
-  t.mock.timers.tick(2999);assert.equal(states.at(-1),"preparing");wait.clear();
+  t.mock.timers.tick(2999);assert.equal(states.at(-1),"thinking");
+  t.mock.timers.tick(1500);assert.equal(states.at(-1),"thinking-long");wait.clear();
   assert.equal(states.at(-1),"idle");
   wait.start(1,4);assert.ok(wait.interrupt(1));t.mock.timers.tick(3010);
   assert.equal(states.at(-1),"idle");assert.ok(!wait.takeCancelledTurn(1,4));assert.ok(!wait.takeCancelledTurn(2,5));
   assert.ok(wait.takeCancelledTurn(1,5));assert.ok(!wait.takeCancelledTurn(1,5));
   wait.start(1,5);wait.interrupt(1);wait.start(1,5);wait.interrupt(1);wait.start(1,5);
   assert.ok(wait.takeCancelledTurn(1,6));assert.ok(!wait.takeCancelledTurn(1,6));assert.ok(wait.takeCancelledTurn(1,7));
-  assert.equal(states.at(-1),"thinking");t.mock.timers.tick(3000);assert.equal(states.at(-1),"preparing");
+  assert.equal(states.at(-1),"thinking");t.mock.timers.tick(4500);assert.equal(states.at(-1),"thinking-long");
   wait.clear();wait.start(2,0);assert.ok(!wait.interrupt(1));wait.clear();
   t.mock.timers.tick(5000);assert.equal(states.at(-1),"idle");
 });

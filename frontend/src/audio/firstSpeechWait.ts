@@ -1,4 +1,4 @@
-export type SpeechWaitPhase = "idle" | "thinking" | "preparing";
+export type SpeechWaitPhase = "idle" | "thinking" | "thinking-long" | "preparing";
 type PendingRequest = { epoch: number; afterTurn: number; preparing: boolean };
 type StageMessage = { stage?: string; mode?: string; mode_epoch?: number; turn_id?: number; obs_id?: string };
 type WaitScope = { mode: string; epoch: number; controller: boolean; turnFloor: number; lastTurn: number };
@@ -19,8 +19,8 @@ export class FirstSpeechWait {
     this.request = request;
     this.notify("thinking");
     this.timer = setTimeout(() => {
-      if (this.request === request) this.prepare(request);
-    }, 3000);
+      if (this.request === request && !request.preparing) this.notify("thinking-long");
+    }, 4500);
   }
 
   private prepare(request: PendingRequest) {

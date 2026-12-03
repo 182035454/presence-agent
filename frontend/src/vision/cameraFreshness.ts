@@ -7,6 +7,8 @@ export interface CameraFreshnessInput {
   lastValidFrameAt: number;
   consecutiveSingleFace: number;
   cameraStale: boolean;
+  primaryLost?: boolean;
+  primaryLocked?: boolean;
   nowMs?: number;
 }
 
@@ -22,7 +24,7 @@ export function isCameraFrozen(
 }
 
 export function isFreshSingleFace(input: CameraFreshnessInput): boolean {
-  if (!input.cameraOn || input.cameraStale) return false;
+  if (!input.cameraOn || input.cameraStale || input.primaryLost || input.primaryLocked === false) return false;
   if (input.faceCount !== 1) return false;
   if (input.consecutiveSingleFace < MIN_CONSECUTIVE_SINGLE_FACE) return false;
   const now = input.nowMs ?? Date.now();

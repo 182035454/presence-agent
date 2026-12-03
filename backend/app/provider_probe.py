@@ -41,7 +41,7 @@ def _exchange(url, kind, headers):
         conn.set_debuglevel(0)
         conn.request(method, url.path or "/", headers=headers)
         with conn.getresponse() as response:
-            body = response.read(_MAX_CATALOG + 1) if kind == "models" and response.status == 200 else b""
+            body = response.read(_MAX_CATALOG + 1) if kind in {"models", "health"} and response.status == 200 else b""
             return response.status, response.headers, body
 
 
@@ -156,6 +156,26 @@ async def probe_providers(cfg: Settings, *, exchange=None) -> dict:
                 suffix = "/models" if kind == "models" else "/audio/speech"
                 url = url._replace(path=url.path.rstrip("/") + suffix)
             response = await asyncio.wait_for(asyncio.to_thread(send, url, kind, headers), _TIMEOUT)
+            if kind == "speech" and local and response[0] in (405, 501):
+                # Check the same local gate without waking its GPU worker.
+                health_url = url._replace(path="/health")
+                response = await asyncio.wait_for(
+                    asyncio.to_thread(send, health_url, "health", headers), max(0, _TIMEOUT - (monotonic() - start))
+                )
+                code, _, body = response
+                if code == 200:
+                    try:
+                        health = json.loads(body)
+                    except (ValueError, RecursionError):
+                        health = None
+                    if not isinstance(health, dict) or health.get("ok") is not True:
+                        return finish("degraded", "invalid_health")
+                    for field in ("backend_ready", "warming"):
+                        if isinstance(health.get(field), bool):
+                            row[field] = health[field]
+                # A second 405 means the health path itself was rejected.
+                if code != 200:
+                    return finish("degraded", "health_rejected")
             status, error = _interpret(kind, *response, row["model"], nonce)
         except (asyncio.TimeoutError, TimeoutError):
             return finish("unreachable", "timeout")
@@ -167,4 +187,6 @@ async def probe_providers(cfg: Settings, *, exchange=None) -> dict:
 
     rows = await asyncio.gather(*(one(c) for c in ("chat", "vision", "tts")))
     return {"overall_ready": all(r["status"] in _READY for r in rows),
+            "live_ready": all(r["status"] == "ready" and r.get("backend_ready", True) for r in rows),
+            "is_replay": cfg.provider_mode == "replay",
             "providers": {r["channel"]: r for r in rows}}

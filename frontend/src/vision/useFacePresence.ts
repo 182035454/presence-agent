@@ -6,6 +6,7 @@ import scalarLoader from "@mediapipe/tasks-vision/vision_wasm_nosimd_internal.js
 import scalarWasm from "@mediapipe/tasks-vision/vision_wasm_nosimd_internal.wasm?url";
 import { HeldObject, cropJpeg, gazePoint, nearFace, type Box, type ObjectHit } from "./heldObject";
 import { CAMERA_STALE_MS } from "./cameraFreshness";
+import { FaceTracker } from "./faceTracker";
 import type { Mode } from "../types";
 
 interface Options {
@@ -27,6 +28,8 @@ const initial = {
   lastValidFrameAt: 0,
   consecutiveSingleFace: 0,
   cameraStale: false,
+  primaryLocked: false,
+  primaryLost: false,
   error: "",
 };
 
@@ -42,16 +45,31 @@ export function useFacePresence(options: Options) {
     if (!enabled) return;
     const video = videoRef.current!;
     const held = new HeldObject();
+    const tracker = new FaceTracker();
     let stream: MediaStream | undefined, detector: FaceDetector | undefined, worker: Worker | undefined;
     let stopped = false, workerReady = false, busy = false, raf = 0;
     let lastFace = -Infinity, lastObject = -Infinity, lastFrame = -1;
-    let lastValidWallMs = 0, consecutiveSingle = 0, staleTimer = 0;
+    let lastValidWallMs = 0, trackingStartedAt = 0, consecutiveSingle = 0, staleTimer = 0;
+    let pendingCutEpoch: number | undefined;
     let face: Box | undefined, objectBox: Box | undefined;
     let result: { time: number; epoch: number; hits: ObjectHit[] } | undefined;
 
+    function protectPrivate(x: number) {
+      const { modeRef, epochRef, onBystanderEnter } = current.current;
+      const epoch = epochRef.current;
+      if (modeRef.current !== "private" || pendingCutEpoch === epoch) return;
+      pendingCutEpoch = epoch;
+      onBystanderEnter(x);
+      // The App advances the epoch synchronously. A later reconnect may return
+      // to the original epoch if the cut never reached the server.
+      if (epochRef.current !== epoch) pendingCutEpoch = undefined;
+    }
+
     function markStaleIfNeeded(wallNow: number) {
-      if (lastValidWallMs > 0 && wallNow - lastValidWallMs > CAMERA_STALE_MS) {
-        if (consecutiveSingle !== 0) consecutiveSingle = 0;
+      if (wallNow - (lastValidWallMs || trackingStartedAt) > CAMERA_STALE_MS) {
+        consecutiveSingle = 0;
+        protectPrivate(0);
+        endObject();
         setState((prev) =>
           prev.cameraStale && prev.consecutiveSingleFace === 0
             ? prev
@@ -114,16 +132,22 @@ export function useFacePresence(options: Options) {
         return;
       }
       lastFrame = video.currentTime;
+      let boxes: Box[];
+      try {
+        boxes = detector.detectForVideo(video, now).detections.flatMap(hit => hit.boundingBox ?? []);
+      } catch {
+        markStaleIfNeeded(wallNow);
+        return;
+      }
       lastValidWallMs = wallNow;
-      const boxes = detector.detectForVideo(video, now).detections.flatMap(hit => hit.boundingBox ?? [])
-        .sort((left, right) => right.width * right.height - left.width * left.height);
-      const { modeRef, epochRef, mirrored, onBystanderEnter } = current.current;
+      const tracked = tracker.update(boxes, now);
+      const { modeRef, epochRef, mirrored } = current.current;
       const point = (box: Box) => gazePoint(box, video.videoWidth, video.videoHeight, mirrored);
-      const primary = boxes[0] ? point(boxes[0]) : { x: 0, y: 0 };
-      const bystanderX = boxes.length >= 2 ? point(boxes[1]).x : null;
-      if (bystanderX !== null && modeRef.current === "private") onBystanderEnter(bystanderX);
-      consecutiveSingle = boxes.length === 1 ? Math.min(consecutiveSingle + 1, 60) : 0;
-      face = boxes.length === 1 ? boxes[0] : undefined;
+      const primary = tracked.primaryBox ? point(tracked.primaryBox) : { x: 0, y: 0 };
+      const bystanderX = tracked.bystanderBox ? point(tracked.bystanderBox).x : null;
+      if (tracked.primaryLost || tracked.faceCount !== 1) protectPrivate(bystanderX ?? 0);
+      consecutiveSingle = tracked.faceCount === 1 && !tracked.primaryLost ? Math.min(consecutiveSingle + 1, 60) : 0;
+      face = tracked.faceCount === 1 ? tracked.primaryBox ?? undefined : undefined;
       if (result && face && modeRef.current === "private" && result.epoch === epochRef.current && now - result.time < 600) {
         checkObject(result.hits, face, now);
       }
@@ -143,6 +167,8 @@ export function useFacePresence(options: Options) {
       setState(prev => ({
         ...prev,
         faceCount: boxes.length,
+        primaryLocked: tracked.primaryLocked,
+        primaryLost: tracked.primaryLost,
         primaryX: primary.x,
         primaryY: primary.y,
         bystanderX,
@@ -157,6 +183,8 @@ export function useFacePresence(options: Options) {
       stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 360, frameRate: 24 }, audio: false });
       if (stopped) { stream.getTracks().forEach(track => track.stop()); return; }
       video.srcObject = stream;
+      trackingStartedAt = Date.now();
+      staleTimer = window.setInterval(() => markStaleIfNeeded(Date.now()), 500);
       await video.play();
       const simd = await FilesetResolver.isSimdSupported();
       if (stopped) return;
@@ -167,7 +195,6 @@ export function useFacePresence(options: Options) {
       });
       if (stopped) { detector.close(); return; }
       setState({ ...initial, cameraOn: true, cameraStale: true });
-      staleTimer = window.setInterval(() => markStaleIfNeeded(Date.now()), 500);
       raf = requestAnimationFrame(tick);
       startObjects();
     }

@@ -33,6 +33,7 @@ export interface ModeStateSnapshot {
   endpoints?: EndpointSummary;
   is_controller?: boolean;
   controller_paired?: boolean;
+  controller_online?: boolean;
   control_token?: string;
   has_suspended: boolean;
   suspended_preview: null;

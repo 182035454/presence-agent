@@ -1,0 +1,493 @@
+"""Wire-level control, text, playback and TTFA regressions with temporary SQLite stores."""
+
+import asyncio
+from contextlib import asynccontextmanager, closing
+from inspect import signature
+import json
+import re
+import socket
+
+import httpx
+import pytest
+import uvicorn
+from websockets.asyncio.client import connect
+
+from app import main
+from app.config import Settings
+from app.memory import DomainMemoryStore
+from app.providers import ModelAdapters
+from app.state import PresenceSession
+from scripts import bench_streaming_ttfa as bench
+
+
+ORIGIN = "http://127.0.0.1:5173"
+PHRASES = ("第一段文字。", "第二段文字。", "第三段文字。", "最后一段文字。")
+QUESTION = "私聊测试暗号-P42"
+DETAIL = "fixture-provider-diagnostic-929"
+API_KEY = "fixture-key-never-send"
+DIAGNOSTIC = f"{DETAIL} /v1/request?api_key={API_KEY} {QUESTION}"
+TOKEN = re.compile(r"ctl-[0-9a-f]{32}")
+TURN_EVENTS = {"turn.stage", "segment.text", "segment.begin", "audio.chunk", "segment.end", "turn.error", "turn.done"}
+
+
+@pytest.fixture
+def backend(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    config = Settings(data_dir=tmp_path, provider_mode="replay", tts_provider="synthetic",
+                      cors_origins=(ORIGIN,), admin_reset_token="")
+    with closing(DomainMemoryStore(tmp_path / "private.db")) as private, \
+            closing(DomainMemoryStore(tmp_path / "public.db")) as public:
+        monkeypatch.setattr(main, "settings", config)
+        monkeypatch.setattr(main, "private_memory", private)
+        monkeypatch.setattr(main, "public_memory", public)
+        monkeypatch.setattr(main, "session", PresenceSession(private, public))
+        monkeypatch.setattr(main, "adapters", ModelAdapters(config))
+        monkeypatch.setattr(main, "_connected_clients", {})
+        monkeypatch.setattr(main, "_active_reply_tasks", set())
+        monkeypatch.setattr(main, "_active_vision_tasks", {})
+        yield main
+
+
+@asynccontextmanager
+async def loopback(app=main.app):
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        address = f"127.0.0.1:{listener.getsockname()[1]}"
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=0, lifespan="off",
+                                               log_config=None, access_log=False))
+        serving = asyncio.create_task(server.serve(sockets=[listener]))
+
+        async def ready():
+            while not server.started:
+                if serving.done():
+                    await serving
+                    pytest.fail("Loopback server exited before startup")
+                await asyncio.sleep(0.01)
+
+        try:
+            await asyncio.wait_for(ready(), 5)
+            yield address
+        finally:
+            server.should_exit = True
+            await asyncio.wait_for(serving, 5)
+
+
+async def send(ws, kind, **fields):
+    await ws.send(json.dumps({"type": kind, **fields}))
+
+
+async def through(ws, kind, **fields):
+    frames = []
+
+    async def read():
+        while True:
+            frame = json.loads(await ws.recv())
+            frames.append(frame)
+            if frame["type"] == kind and all(frame.get(k) == v for k, v in fields.items()):
+                return frames
+
+    try:
+        return await asyncio.wait_for(read(), 3)
+    except asyncio.TimeoutError:
+        pytest.fail(f"Waiting for {kind} {fields}, received {[f['type'] for f in frames]}")
+
+
+@asynccontextmanager
+async def tab(address):
+    options = {"proxy": None} if "proxy" in signature(connect).parameters else {}
+    async with connect(f"ws://{address}/ws", origin=ORIGIN, **options) as ws:
+        initial = (await through(ws, "mode.state"))[-1]
+        yield ws, initial
+
+
+async def barrier(ws):
+    # The denied in-band auth is a FIFO fence for earlier frames on this socket.
+    await send(ws, "control.auth", control_token="invalid-test-barrier")
+    return (await through(ws, "control.denied", action="control.auth"))[:-1]
+
+
+async def inspect_state(address):
+    async with httpx.AsyncClient(trust_env=False) as client:
+        result = await client.get(f"http://{address}/api/inspect")
+        result.raise_for_status()
+        return result.json()
+
+
+def spoken(store):
+    return [(row.turn_id, row.text) for row in store.load_recent_turns() if row.role == "assistant"]
+
+
+def test_controller_online_in_websocket_snapshots_tracks_the_connected_owner(backend):
+    async def run():
+        async with loopback() as address:
+            async with tab(address) as (ws, owner), tab(address) as (peer, observer):
+                assert owner["is_controller"] is True and observer["is_controller"] is False
+                assert owner["controller_online"] is True and observer["controller_online"] is True
+                await ws.close()
+                offline = (await through(peer, "mode.state", controller_online=False))[-1]
+                assert offline["controller_paired"] is True and offline["is_controller"] is False
+            async with tab(address) as (_, waiting):
+                assert waiting["controller_paired"] is True and waiting["controller_online"] is False
+                assert waiting["is_controller"] is False and not waiting.get("control_token")
+    asyncio.run(run())
+
+
+def test_disappearing_during_first_snapshot_releases_pairing(backend):
+    class Gone:
+        headers = {}
+
+        async def accept(self):
+            pass
+
+        async def send_json(self, message):
+            raise main.WebSocketDisconnect()
+
+    asyncio.run(backend.websocket_endpoint(Gone()))
+    assert backend._connected_clients == {}
+    assert backend.session.active_controller_conn_id is None
+    assert backend.session.has_paired_controller()
+
+
+def test_controller_online_in_inspect_snapshot_tracks_the_connected_owner(backend):
+    async def run():
+        async with loopback() as address:
+            assert (await inspect_state(address))["controller_online"] is False
+            async with tab(address) as (ws, first), tab(address) as (peer, _):
+                snapshot = await inspect_state(address)
+                assert snapshot["controller_online"] is True and first["control_token"] not in json.dumps(snapshot)
+                await ws.close()
+                await through(peer, "mode.state", controller_online=False)
+                assert (await inspect_state(address))["controller_online"] is False
+    asyncio.run(run())
+
+
+def test_reclaim_cannot_displace_an_online_controller(backend):
+    async def run():
+        async with loopback() as address, tab(address) as (owner, first), tab(address) as (peer, _):
+            epoch = first["mode_epoch"]
+            await send(peer, "control.reclaim", mode_epoch=epoch)
+            await send(peer, "user.message", mode_epoch=epoch, text=QUESTION)
+            frames = await barrier(peer)
+            reasons = [f.get("reason") for f in frames
+                       if f["type"] == "control.denied" and f["action"] == "control.reclaim"]
+            assert reasons == ["controller_online"]
+            assert any(f["type"] == "control.denied" and f["action"] == "user.message" for f in frames)
+            assert not any(f["type"] == "control.granted" for f in frames)
+            assert first["control_token"] not in json.dumps(frames)
+            await send(owner, "privacy.cut", mode_epoch=epoch)
+            public = (await through(owner, "mode.state", mode="public"))[-1]
+            await send(owner, "resume.private", mode_epoch=public["mode_epoch"])
+            assert (await through(owner, "mode.state", mode="private"))[-1]["is_controller"] is True
+    asyncio.run(run())
+
+
+def test_local_reclaim_rotates_a_lost_token_only_for_the_requester(backend, monkeypatch):
+    async def run():
+        async with loopback() as address:
+            async with tab(address) as (_, initial):
+                old = initial["control_token"]
+                assert TOKEN.fullmatch(old)
+            async with tab(address) as (peer, observer), tab(address) as (claimant, first):
+                assert not observer.get("control_token") and not first.get("control_token")
+                await send(claimant, "control.reclaim", mode_epoch=first["mode_epoch"])
+                frames = await barrier(claimant)
+                grants = [f for f in frames if f["type"] == "control.granted"]
+                assert len(grants) == 1
+                new = grants[0]["control_token"]
+                assert TOKEN.fullmatch(new) and old != new
+                others = await barrier(peer)
+                assert not any(f["type"] == "control.granted" or f.get("is_controller") for f in others)
+                assert any(f["type"] == "mode.state" and f["controller_online"] is True for f in others)
+                assert any(f["type"] == "mode.state" and f["is_controller"] is True for f in frames)
+                snapshot = await inspect_state(address)
+                visible = [observer, first, others, snapshot, [f for f in frames if f["type"] != "control.granted"]]
+                assert not TOKEN.search(json.dumps(visible))
+
+        # Rebuild from the same temporary databases and authenticate via the ordinary WS path.
+        monkeypatch.setattr(backend, "session", PresenceSession(backend.private_memory, backend.public_memory))
+        async with loopback() as address, tab(address) as (returning, first):
+            assert first["is_controller"] is False
+            await send(returning, "control.auth", control_token=old)
+            denied = (await through(returning, "control.denied", action="control.auth"))[-1]
+            assert denied["reason"] == "invalid_token"
+            await send(returning, "control.auth", control_token=new)
+            assert (await through(returning, "mode.state", is_controller=True))[-1]["controller_online"] is True
+    asyncio.run(run())
+
+
+def test_allowed_browser_origin_does_not_make_a_remote_peer_local(backend):
+    async def remote_peer(scope, receive, send_frame):
+        # Only the ASGI peer address changes. All actual traffic uses the temporary loopback port.
+        await backend.app({**scope, "client": ("192.0.2.8", 12345)}, receive, send_frame)
+
+    async def run():
+        async with loopback() as address, tab(address) as (_, first):
+            old = first["control_token"]
+        async with loopback(remote_peer) as address, tab(address) as (remote, initial):
+            await send(remote, "control.reclaim", mode_epoch=initial["mode_epoch"])
+            await send(remote, "user.message", mode_epoch=initial["mode_epoch"], text=QUESTION)
+            frames = await barrier(remote)
+            assert any(f["type"] == "control.denied" and f["action"] == "control.reclaim" for f in frames)
+            assert not any(f["type"] == "control.granted" or f.get("is_controller") for f in frames)
+            assert not TOKEN.search(json.dumps(frames))
+            assert any(f["type"] == "control.denied" and f["action"] == "user.message" for f in frames)
+        async with loopback() as address, tab(address) as (owner, _):
+            await send(owner, "control.auth", control_token=old)
+            await through(owner, "mode.state", is_controller=True)
+    asyncio.run(run())
+
+
+def test_two_local_reclaims_grant_exactly_one_token(backend):
+    async def run():
+        async with loopback() as address:
+            async with tab(address) as (owner, _), tab(address) as (left, waiting), tab(address) as (right, _):
+                await owner.close()
+                peers = (left, right)
+                await asyncio.gather(*(through(ws, "mode.state", controller_online=False) for ws in peers))
+                await asyncio.gather(*(send(ws, "control.reclaim", mode_epoch=waiting["mode_epoch"]) for ws in peers))
+                outcomes = []
+                for frames in await asyncio.gather(barrier(left), barrier(right)):
+                    decision, = [f for f in frames if f["type"] in {"control.granted", "control.denied"}]
+                    outcomes.append(decision["type"])
+                    if decision["type"] == "control.granted":
+                        assert TOKEN.fullmatch(decision["control_token"])
+                    else:
+                        assert (decision["action"], decision["reason"]) == ("control.reclaim", "controller_online")
+                        assert not TOKEN.search(json.dumps(frames))
+                assert sorted(outcomes) == ["control.denied", "control.granted"]
+    asyncio.run(run())
+
+
+async def start_reply(ws, initial, scope):
+    state = initial
+    if scope == "public":
+        await send(ws, "privacy.cut", mode_epoch=state["mode_epoch"])
+        state = (await through(ws, "mode.state", mode="public"))[-1]
+    epoch = state["mode_epoch"]
+    tag = {"mode": state["mode"], "mode_epoch": epoch, "turn_id": state["turn_id"] + 1}
+    if scope == "observation":
+        obs = {"obs_id": "fixture-cup", "mode_epoch": epoch}
+        await send(ws, "obs.begin", **obs, label="杯子")
+        await send(ws, "obs.frame", **obs, label="杯子", crop_b64="AA==")
+        await through(ws, "obs.candidate", **obs)
+        await send(ws, "obs.accept", **obs)
+        tag["obs_id"] = obs["obs_id"]
+    else:
+        await send(ws, "user.message", mode_epoch=epoch, text="公开提问" if scope == "public" else QUESTION)
+    return tag
+
+
+def assert_scope(frame, tag):
+    assert {k: frame[k] for k in tag} == tag
+    assert frame.get("obs_id") == tag.get("obs_id")
+
+
+@pytest.mark.parametrize("scope", ["private", "public", "observation"])
+def test_text_and_pcm_share_segment_identity_and_only_spoken_ack_commits(backend, monkeypatch, scope):
+    async def phrases(*args, **kwargs):
+        for phrase in PHRASES:
+            yield phrase
+
+    monkeypatch.setattr(backend.adapters, "generate_reply", phrases)
+
+    async def run():
+        async with loopback() as address, tab(address) as (ws, initial), tab(address) as (peer, _):
+            tag = await start_reply(ws, initial, scope)
+            frames = await through(ws, "segment.end", segment_id=len(PHRASES))
+            frames.extend(await barrier(ws))
+            texts = [f for f in frames if f["type"] == "segment.text"]
+            assert [(f["segment_id"], f["text"]) for f in texts] == list(enumerate(PHRASES, 1))
+            for frame in frames:
+                if frame["type"] in TURN_EVENTS:
+                    assert_scope(frame, tag)
+            for text in texts:
+                kinds = [f["type"] for f in frames if f.get("segment_id") == text["segment_id"]]
+                assert kinds.index("segment.text") < kinds.index("audio.chunk") < kinds.index("segment.end")
+
+            ack = {"turn_id": tag["turn_id"], "mode_epoch": tag["mode_epoch"], "segment_id": 1, "status": "spoken"}
+            if scope != "public":
+                await send(peer, "playback.ack", **ack)
+                other_frames = await barrier(peer)
+                assert not any(f["type"] in TURN_EVENTS for f in other_frames)
+                assert all(phrase not in json.dumps(other_frames, ensure_ascii=False) for phrase in PHRASES)
+            await send(ws, "playback.ack", **{**ack, "mode_epoch": ack["mode_epoch"] - 1})
+            await send(ws, "playback.ack", **{**ack, "turn_id": ack["turn_id"] + 1})
+            await barrier(ws)
+            assert spoken(backend.private_memory) == spoken(backend.public_memory) == []
+            await send(ws, "playback.ack", **ack)
+            await barrier(ws)
+            prefix = [(tag["turn_id"], PHRASES[0])]
+            assert spoken(backend.private_memory) == ([] if scope == "public" else prefix)
+            assert spoken(backend.public_memory) == (prefix if scope == "public" else [])
+    asyncio.run(run())
+
+
+def assert_safe_error(frame, tag, source, exception_type):
+    assert_scope(frame, tag)
+    assert frame["source"] == source and frame["error"] == exception_type.__name__
+    assert isinstance(frame["message"], str) and re.search(r"[\u4e00-\u9fff]", frame["message"])
+    code = frame["error_code"]
+    assert isinstance(code, str) and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]*", code)
+    if code.startswith(("chat_", "tts_")):
+        assert code.startswith(source + "_")
+    wire = json.dumps(frame, ensure_ascii=False)
+    assert all(value not in wire for value in (DETAIL, API_KEY, QUESTION))
+
+
+@pytest.mark.parametrize("scope,exception_type", [("private", httpx.ConnectError), ("observation", RuntimeError)])
+def test_first_pcm_failure_keeps_text_before_and_after_failure_without_spoken_memory(
+    backend, monkeypatch, caplog, scope, exception_type
+):
+    caplog.set_level("INFO")
+
+    async def run():
+        first_pcm = asyncio.get_running_loop().create_future()
+        voice_started, voice_failed, release_last_phrase = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def phrases(*args, **kwargs):
+            for phrase in PHRASES[:-1]:
+                yield phrase
+            await release_last_phrase.wait()
+            yield PHRASES[-1]
+
+        async def voice(sentence):
+            voice_started.set()
+            try:
+                yield await asyncio.shield(first_pcm)
+            except exception_type:
+                voice_failed.set()
+                raise
+
+        monkeypatch.setattr(backend.adapters, "generate_reply", phrases)
+        monkeypatch.setattr(backend.adapters, "stream_voice_pcm_with_rate", voice)
+        async with loopback() as address, tab(address) as (ws, initial), tab(address) as (peer, _):
+            tag = await start_reply(ws, initial, scope)
+            await asyncio.wait_for(voice_started.wait(), 3)
+            frames = await through(ws, "segment.text", segment_id=len(PHRASES) - 1)
+            assert [f["text"] for f in frames if f["type"] == "segment.text"] == list(PHRASES[:-1])
+            ack = {"mode_epoch": tag["mode_epoch"], "turn_id": tag["turn_id"], "segment_id": 1, "status": "spoken"}
+            await send(ws, "playback.ack", **ack)
+            frames.extend(await barrier(ws))
+            assert spoken(backend.private_memory) == spoken(backend.public_memory) == []
+
+            first_pcm.set_exception(exception_type(DIAGNOSTIC))
+            await asyncio.wait_for(voice_failed.wait(), 3)
+            release_last_phrase.set()
+            frames.extend(await through(ws, "segment.text", segment_id=len(PHRASES)))
+            if not any(f["type"] == "turn.error" for f in frames):
+                frames.extend(await through(ws, "turn.error"))
+            frames.extend(await barrier(ws))
+            texts = [f for f in frames if f["type"] == "segment.text"]
+            assert [(f["segment_id"], f["text"]) for f in texts] == list(enumerate(PHRASES, 1))
+            for frame in texts:
+                assert_scope(frame, tag)
+            for error in (f for f in frames if f["type"] == "turn.error"):
+                assert_safe_error(error, tag, "tts", exception_type)
+            assert not any(f["type"] in {"segment.begin", "audio.chunk", "segment.end", "playback.ack"} for f in frames)
+
+            await send(ws, "playback.ack", **ack)
+            await barrier(ws)
+            assert spoken(backend.private_memory) == spoken(backend.public_memory) == []
+            await send(ws, "privacy.cut", mode_epoch=tag["mode_epoch"], turn_id=tag["turn_id"],
+                       last_full_segment_id=len(PHRASES))
+            public = (await through(ws, "mode.state", mode="public"))[-1]
+            assert spoken(backend.private_memory) == spoken(backend.public_memory) == []
+            observer = await barrier(peer)
+            assert not any(f["type"] in TURN_EVENTS for f in observer)
+            exposed = json.dumps([public, observer, await inspect_state(address)], ensure_ascii=False) + caplog.text
+            assert all(value not in exposed for value in (DETAIL, API_KEY, QUESTION, *PHRASES))
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("scope", ["private", "public"])
+def test_chat_failure_before_first_phrase_has_safe_chinese_error_and_no_text(backend, monkeypatch, caplog, scope):
+    caplog.set_level("INFO")
+
+    async def unavailable(messages, **kwargs):
+        if messages:
+            raise httpx.ConnectError(DIAGNOSTIC)
+        yield "unexpected empty prompt"
+
+    monkeypatch.setattr(backend.adapters, "generate_reply", unavailable)
+
+    async def run():
+        async with loopback() as address, tab(address) as (ws, initial), tab(address) as (observer, _):
+            tag = await start_reply(ws, initial, scope)
+            frames = await through(ws, "turn.error")
+            assert_safe_error(frames[-1], tag, "chat", httpx.ConnectError)
+            assert not any(f["type"] in {"segment.text", "audio.chunk", "segment.end", "playback.ack"} for f in frames)
+            other = await barrier(observer)
+            assert not any(f["type"] in TURN_EVENTS for f in other)
+            exposed = json.dumps([other, await inspect_state(address)], ensure_ascii=False) + caplog.text
+            assert all(value not in exposed for value in (DETAIL, API_KEY, QUESTION))
+            assert spoken(backend.private_memory) == spoken(backend.public_memory) == []
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action", ["privacy.cut", "user.message", "turn.interrupt", "obs.end"])
+@pytest.mark.parametrize("late_result", ["text", "error"])
+def test_revoked_scope_drops_a_late_model_result(backend, monkeypatch, action, late_result):
+    async def run():
+        waiting, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        replacement = "新一轮提问"
+
+        async def delayed(messages, **kwargs):
+            if messages[-1]["content"] == replacement:
+                return
+            waiting.set()
+            try:
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    # A provider result already in flight can still arrive on cancellation.
+                    pass
+                if late_result == "error":
+                    raise httpx.ConnectError(DETAIL)
+                yield QUESTION
+            finally:
+                finished.set()
+
+        monkeypatch.setattr(backend.adapters, "generate_reply", delayed)
+        async with loopback() as address, tab(address) as (ws, initial), tab(address) as (peer, _):
+            tag = await start_reply(ws, initial, "observation" if action == "obs.end" else "private")
+            await asyncio.wait_for(waiting.wait(), 3)
+            bystander = []
+            if action == "privacy.cut":
+                await send(peer, action, mode_epoch=tag["mode_epoch"])
+                bystander = await through(peer, "mode.state", mode="public")
+            elif action == "obs.end":
+                await send(ws, action, mode_epoch=tag["mode_epoch"], obs_id=tag["obs_id"])
+            elif action == "user.message":
+                await send(ws, action, mode_epoch=tag["mode_epoch"], text=replacement)
+            else:
+                await send(ws, action, mode_epoch=tag["mode_epoch"], turn_id=tag["turn_id"])
+            frames = await barrier(ws)
+            release.set()
+            await asyncio.wait_for(finished.wait(), 3)
+            frames.extend(await barrier(ws))
+            bystander.extend(await barrier(peer))
+            assert not any(f["type"] in TURN_EVENTS and f.get("turn_id") == tag["turn_id"] for f in frames)
+            assert not any(f["type"] in TURN_EVENTS for f in bystander)
+            visible = json.dumps([frames, bystander, await inspect_state(address)], ensure_ascii=False)
+            assert DETAIL not in visible and QUESTION not in visible
+            assert spoken(backend.private_memory) == spoken(backend.public_memory) == []
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("streaming", [False, True], ids=["serial-baseline", "prefetch"])
+def test_ttfa_bench_latency_uses_current_phrase_and_voice_interface(backend, monkeypatch, streaming):
+    async def run():
+        fixture = bench.Service()
+        async with await asyncio.start_server(fixture.handle, "127.0.0.1", 0) as upstream:
+            base = f"http://127.0.0.1:{upstream.sockets[0].getsockname()[1]}/v1"
+            adapter = ModelAdapters(Settings(provider_mode="local", chat_base_url=base, chat_api_key="",
+                                             tts_provider="openai", tts_base_url=base, tts_api_key=""))
+            monkeypatch.setattr(backend, "adapters", adapter)
+            if not streaming:
+                monkeypatch.setattr(backend, "_prefetch_phrases", bench.serial)
+                monkeypatch.setattr(adapter, "_openai_speech_pcm", bench.whole_wav.__get__(adapter))
+            async with loopback() as address, tab(address) as (ws, initial):
+                elapsed, turn = await bench.latency(ws, fixture, streaming)
+                assert elapsed > 0 and turn == initial["turn_id"] + 1
+                assert spoken(backend.private_memory) == spoken(backend.public_memory) == []
+    asyncio.run(run())

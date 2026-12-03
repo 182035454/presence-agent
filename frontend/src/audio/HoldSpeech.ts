@@ -1,11 +1,25 @@
 interface Recognition {
   lang: string; continuous: boolean; interimResults: boolean; processLocally?: boolean;
   onresult: ((event: { results: ArrayLike<{ 0: { transcript: string }; isFinal: boolean }> }) => void) | null;
+  onstart: (() => void) | null;
   onend: (() => void) | null;
   onerror: ((event: { error: string }) => void) | null;
   start(): void; stop(): void; abort(): void;
 }
-type Recognizer = new () => Recognition;
+type Recognizer = {
+  new (): Recognition;
+  available?(options: { langs: string[]; processLocally: boolean }): Promise<string>;
+};
+
+export async function hasLocalChinese(Recognizer?: Recognizer): Promise<boolean> {
+  if (!Recognizer?.available) return false;
+  try {
+    return await Recognizer.available({ langs: ["zh-CN"], processLocally: true }) === "available"
+      && "processLocally" in new Recognizer();
+  } catch {
+    return false;
+  }
+}
 
 export function speechRecognizer(): Recognizer | undefined {
   const browser = window as Window & { SpeechRecognition?: Recognizer; webkitSpeechRecognition?: Recognizer };
@@ -20,15 +34,18 @@ export class HoldSpeech {
     send: (text: string) => void,
     fail: (reason: string) => void,
     onEndedEarly?: () => void,
-    localOnly = false
+    localOnly = false,
+    onStarted?: () => void
   ) {
     if (this.active) return false;
-    const engine = new Recognizer();
+    let engine: Recognition;
+    try { engine = new Recognizer(); }
+    catch { fail("无法打开语音识别"); return false; }
     if (localOnly) {
       if (!("processLocally" in engine)) { fail("缺少本地中文识别，请使用文字"); return false; }
       engine.processLocally = true;
     }
-    let released = false, ended = false, text = "";
+    let released = false, ended = false, started = false, text = "";
     let releaseTimer: ReturnType<typeof setTimeout> | null = null;
     const clearTimer = () => {
       if (releaseTimer !== null) {
@@ -40,7 +57,7 @@ export class HoldSpeech {
       if (this.active?.engine !== engine || !released || !ended) return;
       clearTimer();
       this.active = null;
-      if (text.trim()) send(text.trim());
+      if ((!onStarted || started) && text.trim()) send(text.trim());
     };
     this.active = {
       engine,
@@ -51,7 +68,7 @@ export class HoldSpeech {
         if (ended) {
           finish();
         } else {
-          engine.stop();
+          try { engine.stop(); } catch { ended = true; finish(); return; }
           // Guard against browser engines that never emit onend after stop()
           releaseTimer = setTimeout(() => {
             if (this.engine !== engine) return;
@@ -64,6 +81,11 @@ export class HoldSpeech {
     engine.lang = "zh-CN";
     engine.continuous = true;
     engine.interimResults = false;
+    engine.onstart = () => {
+      if (this.active?.engine !== engine || started || released || ended) return;
+      started = true;
+      onStarted?.();
+    };
     engine.onresult = event => {
       if (this.active?.engine === engine) {
         text = Array.from(event.results).filter(r => r.isFinal).map(r => r[0].transcript).join("");
@@ -92,6 +114,6 @@ export class HoldSpeech {
     const active = this.active;
     this.active = null;
     active?.clearTimer();
-    active?.engine.abort();
+    try { active?.engine.abort(); } catch { /* The browser may already have closed the recognizer. */ }
   }
 }

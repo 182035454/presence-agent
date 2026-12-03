@@ -91,13 +91,12 @@ class Service:
             await writer.wait_closed()
 
 
-async def serial(sentences, current, mark):
-    from app.main import _voice_chunks_with_rate
+async def serial(sentences, current, voice_for_phrase, prime_audio):
     async with aclosing(sentences):
         async for sentence in sentences:
             if not current():
                 return
-            async with aclosing(_voice_chunks_with_rate(sentence)) as stream:
+            async with aclosing(voice_for_phrase(sentence)) as stream:
                 yield sentence, stream
 
 

@@ -42,6 +42,7 @@ def forbidden(*args):
 def test_replay_and_synthetic_do_not_dial():
     out = run(config(), forbidden)
     assert out["overall_ready"] is True
+    assert out["is_replay"] is True and out["live_ready"] is False
     rows = out["providers"]
     assert {k: r["status"] for k, r in rows.items()} == {
         "chat": "offline_replay", "vision": "offline_replay", "tts": "offline_synthetic"}
@@ -63,10 +64,11 @@ def test_remote_in_restricted_modes(mode, provider):
 
 
 @pytest.mark.parametrize("provider", ["openai", "jingjing"])
-def test_replay_probes_only_local_tts(provider, monkeypatch):
+@pytest.mark.parametrize("head_status", [405, 501])
+def test_replay_probes_only_local_tts(provider, head_status, monkeypatch):
     calls = []
     class Reply(BytesIO):
-        status, headers = 405, {"Allow": "POST"}
+        headers = {"Allow": "POST"}
     class Direct:
         def __init__(self, host, port, timeout):
             assert (host, port) == ("::1", 8103) and timeout <= 5
@@ -75,14 +77,19 @@ def test_replay_probes_only_local_tts(provider, monkeypatch):
         def request(self, method, path, headers):
             calls.append((method, path))
         def getresponse(self):
-            return Reply()
+            reply = Reply(b'{"ok":true,"backend_ready":false,"warming":true}')
+            reply.status = head_status if calls[-1][0] == "HEAD" else 200
+            return reply
         def close(self):
             pass
     monkeypatch.setenv("HTTP_PROXY", "http://forbidden.example.test:8888")
     monkeypatch.setattr(probe.http.client, "HTTPConnection", Direct)
     out = run(config("replay", provider))
-    assert calls == [("HEAD", "/v1/audio/speech")]
+    assert calls == [("HEAD", "/v1/audio/speech"), ("GET", "/health")]
     assert out["overall_ready"] and out["providers"]["tts"]["status"] == "ready"
+    assert out["providers"]["tts"]["backend_ready"] is False
+    assert out["providers"]["tts"]["warming"] is True
+    assert not out["live_ready"]
 
 
 def test_independent_effective_endpoints_and_concurrency():
@@ -98,7 +105,21 @@ def test_independent_effective_endpoints_and_concurrency():
         return 200, {}, json.dumps({"data": [{"id": expected[url.hostname]}]}).encode()
     out = run(config("local", "jingjing", chat_base_url=DEFAULT_CLOUD_BASE_URL), send)
     assert out["overall_ready"]
+    assert out["live_ready"] and not out["is_replay"]
     assert out["providers"]["vision"]["model"] == "vision-model"
+
+
+@pytest.mark.parametrize("health", [(200, {}, b'{"ok":false}'), (503, {}, b"private diagnostic")])
+def test_rejected_local_health_does_not_report_a_live_voice(health):
+    def send(url, kind, headers):
+        if kind == "speech":
+            return 501, {}, b""
+        assert kind == "health" and url.path == "/health"
+        return health
+    out = run(config("replay", "jingjing"), send)
+    assert not out["live_ready"] and not out["overall_ready"]
+    assert out["providers"]["tts"]["status"] == "degraded"
+    assert "private diagnostic" not in json.dumps(out)
 
 
 def test_cloud_keys_and_catalogs_are_independent():

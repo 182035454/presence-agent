@@ -30,6 +30,22 @@ import type { AvatarSource } from "./vrm/avatarRig";
 const defaultVrm: AvatarSource = { format: "vrm", url: "/avatar.vrm", name: "默认 VRM" };
 const localMmd: AvatarSource = { format: "pmx", url: "/mmd/model.pmx", name: "鸣潮 · 莉莉" };
 
+type ProviderHealth = {
+  live_ready: boolean;
+  is_replay: boolean;
+  providers: Record<"chat" | "vision" | "tts", { status: string; backend_ready?: boolean; warming?: boolean }>;
+};
+
+function providerLabel(row: ProviderHealth["providers"]["tts"]) {
+  if (row.warming) return "语音引擎预热中";
+  if (row.backend_ready === false) return "门房已连接，语音引擎待启动";
+  const labels: Record<string, string> = {
+    ready: "可连接", offline_replay: "离线固定台词", offline_synthetic: "离线合成节奏音",
+    degraded: "服务异常", unreachable: "无法连接", misconfigured: "配置有误", blocked_non_loopback: "已阻止非本机连接",
+  };
+  return labels[row.status] ?? "状态未知";
+}
+
 export default function App() {
   const wsRef = useRef<WebSocket | null>(null);
   const playerRef = useRef<PcmPlayer | null>(null);
@@ -50,11 +66,16 @@ export default function App() {
   });
 
   const [connected, setConnected] = useState(false);
+  const [connectionAttempt, setConnectionAttempt] = useState(0);
+  const reconnectDelay = useRef(1000);
+  const subtitleTimer = useRef<number | undefined>(undefined);
+  const [health, setHealth] = useState<ProviderHealth | null>(null);
+  const [healthError, setHealthError] = useState(false);
+  const healthRequest = useRef<AbortController | null>(null);
   const [snapshot, setSnapshot] = useState<ModeStateSnapshot>({
     mode: "private",
     mode_epoch: 1,
     turn_id: 0,
-    provider_mode: "replay",
     has_suspended: false,
     suspended_preview: null,
     last_cut_ms: null,
@@ -76,6 +97,26 @@ export default function App() {
   const [speaking, setSpeaking] = useState(false);
   const [input, setInput] = useState<string>("");
   const [inspectOpen, setInspectOpen] = useState<boolean>(false);
+  const refreshHealth = useCallback(async () => {
+    healthRequest.current?.abort();
+    const request = new AbortController();
+    healthRequest.current = request;
+    setHealthError(false);
+    try {
+      const response = await fetch("/api/health/providers", { signal: request.signal, cache: "no-store" });
+      if (!response.ok) throw new Error();
+      const result: ProviderHealth = await response.json();
+      if (!result.providers?.chat || !result.providers.vision || !result.providers.tts) throw new Error();
+      if (!request.signal.aborted) setHealth(result);
+    } catch {
+      if (!request.signal.aborted) { setHealth(null); setHealthError(true); }
+    }
+  }, []);
+  useEffect(() => {
+    if (connected) void refreshHealth();
+    else { setHealth(null); setHealthError(false); }
+    return () => healthRequest.current?.abort();
+  }, [connected, refreshHealth]);
   const [hasLocalMmd, setHasLocalMmd] = useState<boolean>(false);
   const [source, setSource] = useState<AvatarSource>(defaultVrm);
   const [mirrored, setMirrored] = useState<boolean>(() => loadMirrored(true));
@@ -112,6 +153,7 @@ export default function App() {
     if (replacingRequest) firstSpeech.finish();
     else firstSpeech.clear();
     pendingSegmentsRef.current.clear();
+    window.clearTimeout(subtitleTimer.current);
     setLiveSubtitle("");
     setSpeaking(false);
   }, [firstSpeech]);
@@ -133,6 +175,8 @@ export default function App() {
     if (firstSpeech.interrupt(epoch)) {
       performanceTrack.cancel();
       stopWaitingTurn(epoch, Math.max(lastKnownTurnIdRef.current, playerRef.current?.currentTurnId ?? 0));
+      window.clearTimeout(subtitleTimer.current);
+      setLiveSubtitle("");
     } else {
       performanceTrack.manualInterrupt(epoch);
     }
@@ -154,7 +198,7 @@ export default function App() {
 
   const sendText = useCallback((value: string, epoch: number) => {
     const text = value.trim();
-    if (!text || epoch !== epochRef.current) return false;
+    if (!text || epoch !== epochRef.current || wsRef.current?.readyState !== WebSocket.OPEN) return false;
     if (modeRef.current === "private" && !isControllerRef.current) {
       setTurnError("当前标签页为旁观连接，仅主控标签页可发送私聊或恢复私聊。");
       return false;
@@ -183,10 +227,13 @@ export default function App() {
 
   const speech = useHoldSpeech(sendText);
   const startSpeech = () => {
-    if (modeRef.current === "private" && !isControllerRef.current) return;
-    interrupt();
-    performanceTrack.listen();
-    speech.start(epochRef.current, modeRef.current === "private");
+    const epoch = epochRef.current, mode = modeRef.current;
+    if (!connected || (mode === "private" && !isControllerRef.current)) return;
+    speech.start(epoch, mode === "private", () => {
+      if (epoch !== epochRef.current || mode !== modeRef.current) return;
+      interrupt();
+      performanceTrack.listen();
+    });
   };
   useLayoutEffect(() => {
     holdingSpeech.current = speech.holding;
@@ -198,7 +245,10 @@ export default function App() {
     const obs = observation.current;
     if (!obs) return;
     observation.current = null;
-    if (obs.turnId !== undefined && performanceTrack.stopTurn({ mode_epoch: obs.epoch, turn_id: obs.turnId })) {
+    if (obs.turnId !== undefined && obs.epoch === epochRef.current && obs.turnId === lastKnownTurnIdRef.current
+        && obs.turnId > minAcceptedTurnIdRef.current) {
+      performanceTrack.stopTurn({ mode_epoch: obs.epoch, turn_id: obs.turnId });
+      minAcceptedTurnIdRef.current = obs.turnId;
       clearPlaybackUi();
     }
     send({ type: "obs.end", mode_epoch: obs.epoch, obs_id: obs.id });
@@ -206,7 +256,7 @@ export default function App() {
   }, [send, performanceTrack, clearPlaybackUi]);
 
   const beginObject = useCallback((label: string, jpeg: string) => {
-    if (modeRef.current !== "private") return;
+    if (modeRef.current !== "private" || !isControllerRef.current) return;
     endObject();
     const id = crypto.randomUUID();
     const epoch = epochRef.current;
@@ -291,34 +341,49 @@ export default function App() {
 
   // Connect WebSocket & PCM Player
   useEffect(() => {
+    let firstSnapshot = true;
+    let retryTimer: number | undefined;
+    let failedVoiceTurn = 0;
+    let doneTurn = 0;
+    const displaySubtitle = (value: string) => {
+      window.clearTimeout(subtitleTimer.current);
+      setLiveSubtitle(value);
+    };
+    const finishSubtitle = (turn: number) => {
+      if (turn !== doneTurn || pendingSegmentsRef.current.size > 0) return;
+      firstSpeech.finish();
+      setSpeaking(false);
+      window.clearTimeout(subtitleTimer.current);
+      subtitleTimer.current = window.setTimeout(() => {
+        if (turn === doneTurn && !pendingSegmentsRef.current.size) setLiveSubtitle("");
+      }, 650);
+    };
+    const showText = (key: string, text: string, mode: Mode) => {
+      setMessages(prev => prev.some(m => m.id === key) ? prev : [...prev, { id: key, role: "assistant", text, mode }]);
+    };
     const player = new PcmPlayer(
       (ack) => {
+        if (playerRef.current !== player) return;
         send({ type: "playback.ack", ...ack });
-        // Only commit assistant sentence to chat log AFTER full playback is confirmed (matches backend spoken ledger)
         if (ack.status !== "spoken") return;
         const key = `${ack.mode_epoch}-${ack.turn_id}-${ack.segment_id}`;
         const seg = pendingSegmentsRef.current.get(key);
         if (!seg || ack.mode_epoch !== epochRef.current || seg.mode !== modeRef.current) return;
         pendingSegmentsRef.current.delete(key);
-        if (!player.isPlaying) {
+        if (!pendingSegmentsRef.current.size) {
           performanceTrack.endPhrase(ack);
           setSpeaking(false);
         }
-        setMessages((prev) =>
-          prev.some((m) => m.id === key)
-            ? prev
-            : [...prev, { id: key, role: "assistant", text: seg.text, mode: seg.mode }]
-        );
+        finishSubtitle(ack.turn_id);
       },
       (epoch, turnId, segmentId, startTime) => {
-        // Live subtitle tracks the currently speaking segment, without prematurely committing to chat log
         const key = `${epoch}-${turnId}-${segmentId}`;
         const seg = pendingSegmentsRef.current.get(key);
         if (!seg || epoch !== epochRef.current || seg.mode !== modeRef.current) return;
         firstSpeech.clear();
         performanceTrack.phrase({ mode_epoch: epoch, turn_id: turnId }, seg.mode, seg.text, startTime);
         setSpeaking(true);
-        setLiveSubtitle(seg.text);
+        displaySubtitle(seg.text);
       },
       (blocked) => setAudioBlocked(blocked)
     );
@@ -330,13 +395,14 @@ export default function App() {
     wsRef.current = ws;
 
     ws.onopen = () => {
-      setConnected(true);
       const savedToken = readTabControlToken();
       if (savedToken) {
         ws.send(JSON.stringify({ type: "control.auth", control_token: savedToken }));
       }
     };
     ws.onclose = () => {
+      if (wsRef.current !== ws) return;
+      wsRef.current = null;
       isControllerRef.current = false;
       cancelSpeech();
       endObject();
@@ -344,10 +410,28 @@ export default function App() {
       player.instantPrivacyCutoff();
       purgePrivateUi();
       setConnected(false);
+      setSnapshot(prev => ({ ...prev, is_controller: false, controller_online: undefined }));
+      retryTimer = window.setTimeout(() => setConnectionAttempt(n => n + 1), reconnectDelay.current);
+      reconnectDelay.current = Math.min(8000, reconnectDelay.current * 2);
     };
     ws.onmessage = (ev) => {
+      if (wsRef.current !== ws) return;
       const msg = JSON.parse(ev.data);
+      if (msg.type === "control.granted") {
+        if (typeof msg.control_token === "string") saveTabControlToken(msg.control_token);
+        setTurnError("");
+        return;
+      }
       if (msg.type === "mode.state") {
+        if (firstSnapshot) {
+          firstSnapshot = false;
+          reconnectDelay.current = 1000;
+          if (msg.mode_epoch < epochRef.current || msg.turn_id < lastKnownTurnIdRef.current) setMessages([]);
+          lastKnownTurnIdRef.current = msg.turn_id;
+          minAcceptedTurnIdRef.current = 0;
+          epochRef.current = msg.mode_epoch;
+          setConnected(true);
+        }
         if (typeof msg.control_token === "string" && msg.control_token) {
           saveTabControlToken(msg.control_token);
         }
@@ -366,6 +450,7 @@ export default function App() {
           purgePrivateUi();
         }
         isControllerRef.current = nextIsCtrl;
+        if (nextIsCtrl && !prevIsCtrl) setTurnError("");
         if (msg.mode_epoch < epochRef.current) {
           setSnapshot((prev) => ({ ...prev, is_controller: nextIsCtrl }));
           return;
@@ -399,11 +484,16 @@ export default function App() {
         return;
       }
       if (msg.type === "control.denied") {
+        if (msg.action === "control.auth" && isControllerRef.current) return;
+        if (typeof msg.controller_online === "boolean") {
+          setSnapshot(prev => ({ ...prev, controller_online: msg.controller_online }));
+        }
         if (msg.action === "user.message") { firstSpeech.clear(); performanceTrack.listen(); }
         setTurnError(
           msg.reason === "controller_online"
             ? "已有在线主控标签页正在运行，当前标签页保持旁观状态。"
-            : "当前标签页为非主控连接，仅支持观看公开对话或触发紧急避嫌切公开。"
+            : msg.reason === "loopback_required" ? "请在这台电脑上打开页面接管主控。"
+            : "当前为旁观连接。原主控离线后，可在本机重新接管。"
         );
         return;
       }
@@ -414,44 +504,42 @@ export default function App() {
         }
         return;
       }
-      if (msg.type === "turn.error") {
-        const errTurnId = typeof msg.turn_id === "number" ? msg.turn_id : 0;
-        const activeTurnId = player.currentTurnId;
-        if (
-          msg.mode_epoch !== epochRef.current ||
-          (errTurnId > 0 && errTurnId <= minAcceptedTurnIdRef.current) ||
-          (errTurnId > 0 && activeTurnId > errTurnId)
-        ) {
-          return;
-        }
-        const floor = Math.max(minAcceptedTurnIdRef.current, errTurnId, activeTurnId);
-        minAcceptedTurnIdRef.current = floor;
-        performanceTrack.cancel();
-        player.stopActive(floor);
-        clearPlaybackUi();
-        setTurnError(`模型或语音调用失败：${msg.error}`);
-        return;
-      }
       if (msg.mode_epoch !== epochRef.current || (msg.obs_id && msg.obs_id !== observation.current?.id)) return;
-      if (
-        (msg.type === "segment.begin" || msg.type === "audio.chunk" || msg.type === "segment.end") &&
-        ((modeRef.current === "private" && !isControllerRef.current) ||
-          (typeof msg.turn_id === "number" && msg.turn_id <= minAcceptedTurnIdRef.current))
-      ) {
-        return;
+      if (["segment.text", "segment.begin", "audio.chunk", "segment.end", "turn.done", "turn.error"].includes(msg.type)) {
+        if (msg.mode !== modeRef.current || (msg.mode === "private" && !isControllerRef.current) ||
+            !Number.isSafeInteger(msg.turn_id) || msg.turn_id <= minAcceptedTurnIdRef.current ||
+            msg.turn_id < lastKnownTurnIdRef.current) return;
+        if (!msg.obs_id && stopWaitingTurn(msg.mode_epoch, msg.turn_id)) return;
+        lastKnownTurnIdRef.current = msg.turn_id;
+        if (msg.obs_id && observation.current) observation.current.turnId = msg.turn_id;
       }
       interactionTick.current++;
-      if (msg.type === "segment.begin") {
-        if (msg.mode !== modeRef.current) return;
-        if (!msg.obs_id && stopWaitingTurn(msg.mode_epoch, msg.turn_id)) return;
-        if (typeof msg.turn_id === "number" && msg.turn_id > lastKnownTurnIdRef.current) {
-          lastKnownTurnIdRef.current = msg.turn_id;
+      if (msg.type === "segment.text") {
+        const key = `${msg.mode_epoch}-${msg.turn_id}-${msg.segment_id}`;
+        showText(key, msg.text, msg.mode);
+        displaySubtitle(msg.text);
+      } else if (msg.type === "turn.done") {
+        doneTurn = msg.turn_id;
+        finishSubtitle(doneTurn);
+      } else if (msg.type === "turn.error") {
+        firstSpeech.finish();
+        if (msg.source === "tts") {
+          failedVoiceTurn = msg.turn_id;
+          player.stopActive(msg.turn_id);
+          performanceTrack.cancel();
+          pendingSegmentsRef.current.clear();
+          setSpeaking(false);
         }
-        if (msg.obs_id && observation.current) observation.current.turnId = msg.turn_id;
+        setTurnError(msg.message || (msg.source === "tts" ? "语音合成失败，已保留文字回复。" : "对话服务暂时不可用，请稍后再试。"));
+        doneTurn = msg.turn_id;
+        finishSubtitle(doneTurn);
+      } else if (msg.type === "segment.begin") {
+        if (msg.turn_id === failedVoiceTurn) return;
         const ok = player.beginSegment(msg.mode_epoch, msg.turn_id, msg.segment_id, msg.text);
         if (!ok) return;
         const key = `${msg.mode_epoch}-${msg.turn_id}-${msg.segment_id}`;
         pendingSegmentsRef.current.set(key, { text: msg.text, mode: msg.mode });
+        showText(key, msg.text, msg.mode);
       } else if (msg.type === "audio.chunk") {
         player.enqueuePcmBase64(
           msg.mode_epoch,
@@ -476,27 +564,35 @@ export default function App() {
     };
 
     return () => {
+      window.clearTimeout(retryTimer);
+      window.clearTimeout(subtitleTimer.current);
+      if (wsRef.current === ws) wsRef.current = null;
       firstSpeech.clear();
       ws.onclose = null;
       ws.onmessage = null;
       performanceTrack.cancel();
-      player.dispose();
       playerRef.current = null;
+      player.dispose();
       ws.close();
     };
-  }, [cancelSpeech, endObject, objectVisible, purgePrivateUi, send, performanceTrack, clearPlaybackUi, firstSpeech, stopWaitingTurn]);
+  }, [connectionAttempt, cancelSpeech, endObject, objectVisible, purgePrivateUi, send, performanceTrack, clearPlaybackUi, firstSpeech, stopWaitingTurn]);
 
   const sendMessage = (textOverride?: string) => {
     if (sendText(textOverride ?? input, epochRef.current) && !textOverride) setInput("");
   };
 
   // When camera is enabled, require fresh consecutive single-face confirmation (rejects frozen frames)
-  const isController = snapshot.is_controller !== false;
+  const isController = connected && snapshot.is_controller === true;
+  const canChat = connected && (isController || snapshot.mode === "public");
+  const micReason = !speech.supported ? "浏览器不支持语音识别，请使用文字"
+    : snapshot.mode === "private" && speech.localSupport !== "available"
+      ? speech.localSupport === "checking" ? "正在检查本机中文识别" : "本机离线中文识别不可用，请使用文字"
+      : "";
   const freshSingleFace = isFreshSingleFace(faceState);
   const canResumePrivate = connected && isController && (cameraEnabled ? freshSingleFace : true);
 
   const handleResumePrivate = () => {
-    if (!canResumePrivate) return;
+    if (!canResumePrivate || (cameraEnabled && !isFreshSingleFace(faceState))) return;
     playerRef.current?.unlock();
     send({ type: "resume.private", mode_epoch: epochRef.current });
   };
@@ -612,7 +708,7 @@ export default function App() {
   const localVoice = /jingjing|local/i.test(snapshot.endpoints?.tts_provider ?? "");
   const waitText = waitPhase === "preparing"
     ? localVoice ? "本地语音准备中，请稍候…" : "语音准备中，请稍候…"
-    : "思考中…";
+    : waitPhase === "thinking-long" ? "模型思考中，请稍候…" : "思考中…";
   const publicReqPayload = snapshot.last_public_request_payload;
   const publicReqStage = String(publicReqPayload?.stage ?? "");
   const publicReqStatus = publicReqPayload?.http_status;
@@ -645,7 +741,7 @@ export default function App() {
         performanceTrack={performanceTrack}
         source={source}
         subtitle={liveSubtitle || (waitingForSpeech ? waitText : "")}
-        waitingForSpeech={waitingForSpeech}
+        waitingForSpeech={waitingForSpeech && !liveSubtitle}
       />
 
       {/* Top minimal bar */}
@@ -654,15 +750,14 @@ export default function App() {
           <span className={`mode-pill ${snapshot.mode}`}>
             {snapshot.mode === "private" ? "私聊模式" : "公开保护模式（已清空私密界面）"}
           </span>
-          <span className="meta-pill">
-            {connected ? "已连后端" : "未连接"} · epoch #{snapshot.mode_epoch} ·{" "}
-            {snapshot.provider_mode}
-          </span>
-          {snapshot.last_cut_ms !== null && (
-            <span className="meta-pill">本地调度：{snapshot.last_cut_ms} ms</span>
+          <span className="meta-pill">{connected ? isController ? "已连接" : "旁观中" : "正在连接…"}</span>
+          {connected && snapshot.provider_mode === "replay" && (
+            <strong className="replay-notice">当前为离线演示模式（固定台词，未接入真实大模型）</strong>
           )}
-          {connected && !isController && (
-            <span className="meta-pill">旁观连接（仅主控可私聊/恢复）</span>
+          {connected && !isController && snapshot.controller_online === false && (
+            <button className="primary-btn" onClick={() => send({ type: "control.reclaim" })}>
+              原主控已离线 · 重新接管主控
+            </button>
           )}
         </div>
 
@@ -672,29 +767,23 @@ export default function App() {
           ) : (
             <button onClick={stopCamera}>关闭摄像头 ({faceState.faceCount} 人)</button>
           )}
-          <button aria-pressed={mirrored} onClick={toggleMirrored}>镜像翻转：{mirrored ? "开" : "关"}</button>
-          <button aria-pressed={calStep !== null || !!calibration} onClick={openCalibration}>
-            {calibration ? "视线已校准" : "视线校准"}
-          </button>
-          {hasLocalMmd && (
-            <button aria-pressed={source === localMmd} onClick={() => setSource(localMmd)}>鸣潮 · 莉莉</button>
+          {snapshot.mode === "private" ? (
+            <button disabled={!connected} onClick={() => triggerPrivacyCut(0)}>切换到公开模式</button>
+          ) : (
+            <button className="primary-btn" disabled={!canResumePrivate} onClick={handleResumePrivate}>
+              {cameraEnabled
+                ? freshSingleFace ? "画面仅检测到 1 张脸 · 请人工确认无旁人后点“接着聊”"
+                  : faceState.cameraStale ? "摄像头画面未刷新，暂不可恢复"
+                  : faceState.primaryLost ? "主脸跟踪已中断，请确认环境后重新开启摄像头"
+                  : "等待稳定的单人画面"
+                : "请确认无旁人后点“接着聊”"}
+            </button>
           )}
-          <button aria-pressed={source === defaultVrm} onClick={() => setSource(defaultVrm)}>默认 VRM</button>
-          <label className="file-btn">
-            加载 VRM
-            <input
-              type="file"
-              accept=".vrm"
-              hidden
-              onChange={(e) => {
-                const f = e.target.files?.[0];
-                if (f) handleVrmFile(f);
-              }}
-            />
-          </label>
-          <button onClick={() => setInspectOpen((v) => !v)}>
-            {inspectOpen ? "收起状态条" : "展开状态条"}
-          </button>
+          <button aria-expanded={inspectOpen} aria-controls="debug-drawer" onClick={() => {
+            if (!inspectOpen && connected) void refreshHealth();
+            setInspectOpen(!inspectOpen);
+            if (inspectOpen) setCalStep(null);
+          }}>演示与调试</button>
         </div>
       </header>
 
@@ -734,7 +823,45 @@ export default function App() {
 
       {/* Collapsible diagnostic strip for interview verification */}
       {inspectOpen && (
-        <aside className="inspect-panel">
+        <aside className="inspect-panel" id="debug-drawer" aria-label="演示与调试">
+          <h2>演示与调试</h2>
+          <div className="provider-health" role="status">
+            {health ? (["chat", "vision", "tts"] as const).map(channel => (
+              <div key={channel}><strong>{{ chat: "Chat · 对话", vision: "Vision · 看物", tts: "TTS · 语音" }[channel]}</strong>
+                <span>{providerLabel(health.providers[channel])}</span></div>
+            )) : !connected ? "等待后端连接" : healthError ? "无法读取服务状态" : "正在查询服务状态…"}
+          </div>
+          <fieldset disabled={!isController} className="drawer-actions">
+            <legend>演示操作</legend>
+            {snapshot.mode === "private" ? <>
+              <button disabled={!isController} onClick={() => sendMessage("我想给室友挑个生日杯，她特别喜欢猫，预算200元以内，帮我参谋一下。")}>演示：聊生日猫猫杯</button>
+              <button onClick={handleSimulateMug} disabled={!isController || cameraEnabled || snapshot.provider_mode !== "replay"}>演示：举杯凑近看</button>
+              <button disabled={!isController} onClick={() => triggerPrivacyCut(0.65)}>模拟室友探头（立刻停声切公开）</button>
+            </> : <button disabled={!isController} onClick={() => sendMessage("咦，你们刚才在聊什么呀？")}>模拟室友追问“刚才聊什么”</button>}
+          </fieldset>
+          <fieldset disabled={!isController} className="drawer-actions">
+            <legend>镜头与角色</legend>
+              <button aria-pressed={mirrored} onClick={toggleMirrored}>镜像翻转：{mirrored ? "开" : "关"}</button>
+              <button aria-pressed={calStep !== null || !!calibration} onClick={openCalibration}>
+                {calibration ? "视线已校准" : "视线校准"}
+              </button>
+              {hasLocalMmd && (
+                <button aria-pressed={source === localMmd} onClick={() => setSource(localMmd)}>鸣潮 · 莉莉</button>
+              )}
+              <button aria-pressed={source === defaultVrm} onClick={() => setSource(defaultVrm)}>默认 VRM</button>
+              <label className="file-btn">
+                加载 VRM
+                <input
+                  type="file"
+                  accept=".vrm"
+                  hidden
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) handleVrmFile(f);
+                  }}
+                />
+              </label>
+          </fieldset>
           <div className="inspect-row">
             <strong>当前模式：</strong>
             {snapshot.mode} (epoch {snapshot.mode_epoch}) ·{" "}
@@ -808,54 +935,6 @@ export default function App() {
 
       {/* Bottom interaction dock */}
       <footer className="chat-dock">
-        <div className="quick-actions">
-          {snapshot.mode === "private" ? (
-            <>
-              <button
-                onClick={() =>
-                  sendMessage("我想给室友挑个生日杯，她特别喜欢猫，预算200元以内，帮我参谋一下。")
-                }
-              >
-                演示：聊生日猫猫杯
-              </button>
-              <button onClick={handleSimulateMug} disabled={cameraEnabled || snapshot.provider_mode !== "replay"}>
-                演示：举杯凑近看
-              </button>
-              <button className="warn-btn" onClick={() => triggerPrivacyCut(0.65)}>
-                模拟室友探头（立刻停声切公开）
-              </button>
-            </>
-          ) : (
-            <>
-              <button onClick={() => sendMessage("咦，你们刚才在聊什么呀？")}>
-                模拟室友追问“刚才聊什么”
-              </button>
-              <button
-                className="primary-btn"
-                disabled={!canResumePrivate}
-                title={
-                  cameraEnabled && !freshSingleFace
-                    ? faceState.cameraStale
-                      ? "摄像头画面已冻结或无新鲜帧，请检查画面或关闭摄像头后手动确认"
-                      : "摄像头开启时需连续检测到仅本人 1 张脸才可恢复私聊"
-                    : undefined
-                }
-                onClick={handleResumePrivate}
-              >
-                {cameraEnabled
-                  ? faceState.cameraStale
-                    ? "摄像头画面未刷新 · 暂不可恢复"
-                    : freshSingleFace
-                      ? "已连续确认仅你 1 人 · 点“接着聊”"
-                      : faceState.faceCount === 1
-                        ? "正在连续确认单人画面..."
-                        : `需仅本人 1 人入镜才可恢复（当前 ${faceState.faceCount} 人）`
-                  : "手动演示 · 确认无人后点“接着聊”"}
-              </button>
-            </>
-          )}
-        </div>
-
         <div className="chat-log" ref={chatLogRef} role="log" aria-label="聊天记录">
           {visibleMessages.map((m) => (
             <div key={m.id} className={`bubble ${m.role}`}>
@@ -873,6 +952,7 @@ export default function App() {
           }}
         >
           <input
+            disabled={!canChat}
             value={input}
             onChange={(e) => { if (!waitingForSpeech) performanceTrack.listen(); interactionTick.current++; setInput(e.target.value); }}
             onCompositionUpdate={() => { if (!waitingForSpeech) performanceTrack.listen(); interactionTick.current++; }}
@@ -886,9 +966,9 @@ export default function App() {
           <button
             type="button"
             className="hold-speech"
-            disabled={!speech.supported || !connected || (snapshot.mode === "private" && !isController)}
+            disabled={!canChat || !!micReason}
             aria-pressed={speech.holding}
-            title={speech.supported ? (snapshot.mode === "private" ? "使用设备上的中文语音识别" : "按住录音，松开发送") : "浏览器不支持语音识别，请使用文字"}
+            title={micReason || (snapshot.mode === "private" ? "使用设备上的中文语音识别" : "按住录音，松开发送")}
             onPointerDown={(event) => {
               if (event.button === 0 && event.isPrimary) {
                 event.currentTarget.setPointerCapture(event.pointerId);
@@ -912,17 +992,14 @@ export default function App() {
           >
             {speech.holding ? "松开发送" : "按住说话"}
           </button>
-          <button type="submit" className="primary-btn" disabled={!connected || (snapshot.mode === "private" && !isController)}>
+          <button type="submit" className="primary-btn" disabled={!canChat}>
             发送
           </button>
         </form>
-        {audioBlocked && (
-          <div role="status" className="cam-error">
-            浏览器暂停了音频播放，请点击页面任意位置解锁声音后同步出声与字幕。
-          </div>
-        )}
-        {turnError && <div role="alert" className="cam-error">{turnError}</div>}
-        {speech.error && <div role="status" className="cam-error">{speech.error}</div>}
+        <div className="conversation-status" role={turnError ? "alert" : "status"}>
+          {turnError || speech.error || (audioBlocked ? "浏览器暂停了声音，点击页面即可继续播放。"
+            : waitPhase === "preparing" && liveSubtitle ? waitText : micReason)}
+        </div>
         <div className="credit-line">
           <span>默认 VRM 模型：Seed-san © VirtualCast, Inc.</span>
           <a href="https://vrm.dev/licenses/1.0/" target="_blank" rel="noreferrer">VRM License 1.0</a>

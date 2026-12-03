@@ -93,7 +93,9 @@ def test_bounded_prefetch_backpressure_order_and_numeric_diagnostics(tmp_path, m
         adapters = ModelAdapters(Settings(provider_mode="local"))
         monkeypatch.setattr(main, "adapters", adapters)
         ahead = asyncio.Event()
+        second_voice_started = asyncio.Event()
         fetched, synthesized, sent = [], [], []
+        audio_leads = []
         secret = "PRIVATE_MARKER"
 
         async def tokens(*a, **k):
@@ -104,8 +106,11 @@ def test_bounded_prefetch_backpressure_order_and_numeric_diagnostics(tmp_path, m
         async def voice(text):
             _mark("tts_request_ms")
             synthesized.append(text)
+            audio_leads.append(len(synthesized) - sum(m["type"] == "segment.end" for m in sent))
+            if len(synthesized) == 2:
+                second_voice_started.set()
             yield 0, "AAA=", 1, 32000
-            if len(synthesized) == 1:
+            if text == f"{secret}0。":
                 await ahead.wait()
             yield 1, "AAA=", 2, 32000
 
@@ -113,8 +118,9 @@ def test_bounded_prefetch_backpressure_order_and_numeric_diagnostics(tmp_path, m
             async def send_json(self, message):
                 sent.append(message)
                 if message["type"] == "segment.begin" and message["segment_id"] == 1:
-                    await asyncio.sleep(0)
-                    assert fetched == [0, 1] and len(synthesized) == 2
+                    await second_voice_started.wait()
+                    assert fetched == list(range(len(fetched))) and len(fetched) >= 2
+                    assert synthesized == [f"{secret}0。", f"{secret}1。"]
                     ahead.set()
 
         monkeypatch.setattr(adapters, "_chat_tokens", tokens)
@@ -124,6 +130,11 @@ def test_bounded_prefetch_backpressure_order_and_numeric_diagnostics(tmp_path, m
             turn = session.start_user_turn(secret, 1)
             await asyncio.wait_for(main._stream_turn_reply(Socket(), turn, 1,
                                    adapters.generate_reply([], "private"), "private"), 2)
+            assert fetched == list(range(8))
+            assert [m["text"] for m in sent if m["type"] == "segment.text"] == [
+                f"{secret}{n}。" for n in fetched
+            ]
+            assert max(audio_leads) == 2
             assert [m["segment_id"] for m in sent if m["type"] == "segment.end"] == list(range(1, 9))
             records = [r for r in caplog.records if r.msg.startswith("turn.timing ")]
             assert len(records) == 1 and secret not in records[0].getMessage()
@@ -219,7 +230,7 @@ def test_interruption_closes_inflight_streams_and_drops_stale_ack(action, tmp_pa
             ws.send("playback.ack", turn_id=turn, segment_id=1, status="spoken")
             await asyncio.sleep(0)
             assert not session.is_active_turn(turn, 1)
-            assert not any(m["type"] in ("segment.begin", "segment.end", "audio.chunk") and
+            assert not any(m["type"] in ("segment.text", "segment.begin", "segment.end", "audio.chunk", "turn.error") and
                            m["turn_id"] == turn for m in ws.out[before:])
             assert all(row.role != "assistant" for store in stores for row in store.load_recent_turns())
         finally:
@@ -295,8 +306,13 @@ def test_stage_is_scoped_text_free_and_before_first_synthesis(monkeypatch, scena
 
         monkeypatch.setattr(main, "_voice_chunks_with_rate", voice)
         await main._stream_turn_reply(SimpleNamespace(send_json=send), 7, 3, phrases(), mode, obs)
-        if scenario in ("expired", "obs_revoked", "no_phrase"):
+        if scenario in ("expired", "obs_revoked"):
             assert not events and not calls
+            return
+        if scenario == "no_phrase":
+            assert not calls
+            assert events == [{"type": "turn.done", "mode": mode, "mode_epoch": 3,
+                               "turn_id": 7, "segment_count": 0}]
             return
         tag = {"type": "turn.stage", "mode": mode, "mode_epoch": 3, "turn_id": 7, "stage": "synthesizing"}
         if obs:
@@ -344,12 +360,10 @@ def test_remote_cloud_compat_endpoint_gets_standard_fields(monkeypatch):
     asyncio.run(run())
 
 
-def test_jingjing_lookahead_reads_text_without_holding_next_gpu_stream(monkeypatch):
+def test_jingjing_lookahead_reads_text_without_holding_next_gpu_stream():
     from app import main
 
     async def run():
-        adapter = ModelAdapters(Settings(provider_mode="local", tts_provider="jingjing"))
-        monkeypatch.setattr(main, "adapters", adapter)
         text_ready, opened = [], []
         async def sentences():
             for item in ("one", "two"):
@@ -359,10 +373,7 @@ def test_jingjing_lookahead_reads_text_without_holding_next_gpu_stream(monkeypat
             opened.append(sentence)
             yield 0, "AAA=", 1, 32000
             yield 1, "AAA=", 2, 32000
-        async def first():
-            pass
-        monkeypatch.setattr(main,"_voice_chunks_with_rate",audio)
-        async with aclosing(main._prefetch_phrases(sentences(), lambda: True, lambda _: None, first)) as pairs:
+        async with aclosing(main._prefetch_phrases(sentences(), lambda: True, audio, False)) as pairs:
             for idx in (1,2):
                 text, stream = await anext(pairs)
                 async with aclosing(stream):

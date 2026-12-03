@@ -6,13 +6,14 @@ from contextlib import aclosing
 import hmac
 import json
 import logging
+import httpx
 from time import perf_counter
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
-from .config import settings
+from .config import is_loopback_url, settings
 from .provider_probe import probe_providers
 from .memory import DomainMemoryStore
 from .providers import ModelAdapters, SAMPLE_RATE, turn_timing
@@ -62,6 +63,7 @@ def _mode_state_message(
         "provider_mode": settings.provider_mode,
         "endpoints": settings.endpoint_summary(),
         **clean_snap,
+        "controller_online": session.active_controller_conn_id in _connected_clients,
     }
     if is_controller is not None:
         msg["is_controller"] = is_controller
@@ -79,8 +81,9 @@ def _is_allowed_origin(origin: str | None) -> bool:
     return normalized in allowed
 
 
-def _is_loopback_client(request: Request) -> bool:
-    host = (request.client.host if request.client else "").strip().lower()
+def _is_loopback_client(request: Request | WebSocket) -> bool:
+    peer = getattr(request, "client", None)
+    host = (peer.host if peer else "").strip().lower()
     return host in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost", "testclient")
 
 
@@ -139,6 +142,7 @@ async def inspect_state() -> dict[str, object]:
     # Never expose raw private memory rows, control tokens, exception details, or suspended_preview over HTTP
     snap = dict(session.state_snapshot())
     snap["suspended_preview"] = None
+    snap["controller_online"] = session.active_controller_conn_id in _connected_clients
     snap["recent_events"] = [
         sanitize_event_record(e)
         for e in snap.get("recent_events", [])
@@ -212,23 +216,18 @@ _TIMING_FIELDS = frozenset({
 })
 
 
-async def _prefetch_phrases(sentences, current, mark, first_phrase_ready):
+async def _prefetch_phrases(sentences, current, voice_for_phrase, prime_audio):
     """Look ahead one phrase. Only independent audio providers also prime its first PCM block."""
     opened = set()
     pending = None
 
-    async def next_phrase(prime, *, first=False):
+    async def next_phrase(prime):
         if not current():
             return None
         sentence = await anext(sentences, None)
         if sentence is None or not current():
             return None
-        mark("first_phrase_ms")
-        if first:
-            await first_phrase_ready()
-            if not current():
-                return None
-        audio = _voice_chunks_with_rate(sentence)
+        audio = voice_for_phrase(sentence)
         opened.add(audio)
         first_block = None
         if prime:
@@ -245,11 +244,7 @@ async def _prefetch_phrases(sentences, current, mark, first_phrase_ready):
 
     async with aclosing(sentences):
         try:
-            # Start SSE in the turn task immediately. Only the lookahead needs a worker.
-            # Native Jingjing requests share one mutable GPU decoder. Prefetch the
-            # next text, but let the current HTTP stream drain before opening another.
-            prime_audio = not getattr(adapters, "uses_jingjing_chunks", False)
-            item = await next_phrase(False, first=True) if current() else None
+            item = await next_phrase(False) if current() else None
             while item is not None and current():
                 sentence, first_block, audio = item
                 pending = asyncio.create_task(next_phrase(prime_audio))
@@ -267,6 +262,28 @@ async def _prefetch_phrases(sentences, current, mark, first_phrase_ready):
                 await audio.aclose()
 
 
+def _provider_error(exc: Exception, source: str) -> dict[str, str]:
+    service = "语音服务" if source == "tts" else "对话模型"
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+        detail = {
+            401: "密钥无效，请检查服务配置", 403: "没有访问权限，请检查服务配置",
+            429: "请求过于频繁或额度已用完，请稍后再试",
+            500: "服务内部出错，请稍后再试", 502: "上游服务连接失败，请稍后再试",
+            503: "服务暂时不可用，请稍后再试", 504: "上游服务响应超时，请稍后再试",
+        }.get(status, "服务未能完成请求，请检查配置或稍后再试")
+        code, message = f"http_{status}", f"{service}返回 HTTP {status}，{detail}。"
+    elif isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+        code, message = "timeout", f"{service}响应超时，请稍后再试。"
+    elif isinstance(exc, (httpx.NetworkError, ConnectionError)):
+        code, message = "connection_failed", f"连接不上{service}，请检查服务是否已启动及地址是否正确。"
+    else:
+        code, message = "unavailable", f"{service}暂时无法完成请求，请稍后再试。"
+    if source == "tts":
+        message = f"语音合成失败，已保留文字回复。{message}"
+    return {"source": source, "error_code": f"{source}_{code}", "error": type(exc).__name__, "message": message}
+
+
 async def _stream_turn_reply(
     ws: WebSocket,
     turn_id: int,
@@ -276,11 +293,13 @@ async def _stream_turn_reply(
     obs_id: str | None = None,
     *,
     started_at: float | None = None,
+    owner_conn_id: str | None = None,
 ) -> None:
     def current() -> bool:
         return (
             session.mode == mode
             and session.is_active_turn(turn_id, epoch)
+            and (mode != "private" or owner_conn_id is None or session.is_controller(owner_conn_id))
             and (obs_id is None or session.can_accept_observation(obs_id, epoch))
         )
 
@@ -291,17 +310,50 @@ async def _stream_turn_reply(
         if name in _TIMING_FIELDS and name not in timings:
             timings[name] = round((perf_counter() - started) * 1000, 3)
 
-    async def first_phrase_ready():
-        if current():
-            stage = {"type": "turn.stage", "mode": mode, "mode_epoch": epoch,
-                     "turn_id": turn_id, "stage": "synthesizing"}
-            if obs_id is not None:
-                stage["obs_id"] = obs_id
-            await ws.send_json(stage)
+    scope = {"mode": mode, "mode_epoch": epoch, "turn_id": turn_id}
+    if obs_id is not None:
+        scope["obs_id"] = obs_id
+    # The model has a bounded reply length. Queue text only; the separate audio
+    # consumer holds at most one additional PCM block and never opens two Jingjing streams.
+    ready: asyncio.Queue[str | None] = asyncio.Queue()
+    text_count = 0
 
-    timing_token = turn_timing.set(mark)
-    try:
-        async with aclosing(_prefetch_phrases(sentences, current, mark, first_phrase_ready)) as phrases:
+    async def report(exc, source):
+        session.log_event("provider.failed", error=type(exc).__name__)
+        if current():
+            await ws.send_json({"type": "turn.error", **scope, **_provider_error(exc, source)})
+
+    async def publish_text():
+        nonlocal text_count
+        try:
+            async with aclosing(sentences):
+                if not current():
+                    return
+                async for sentence in sentences:
+                    if not current():
+                        break
+                    if text_count == 0:
+                        mark("first_phrase_ms")
+                        await ws.send_json({"type": "turn.stage", **scope, "stage": "synthesizing"})
+                        if not current():
+                            break
+                    text_count += 1
+                    await ws.send_json({"type": "segment.text", **scope, "segment_id": text_count, "text": sentence})
+                    if not current():
+                        break
+                    ready.put_nowait(sentence)
+        except Exception as exc:
+            await report(exc, "chat")
+        finally:
+            ready.put_nowait(None)
+
+    async def queued_phrases():
+        while (sentence := await ready.get()) is not None:
+            yield sentence
+
+    async def play_audio():
+        prime_audio = not getattr(adapters, "uses_jingjing_chunks", False)
+        async with aclosing(_prefetch_phrases(queued_phrases(), current, _voice_chunks_with_rate, prime_audio)) as phrases:
             segment_id = 0
             async for sentence, stream in phrases:
                 if not current():
@@ -319,14 +371,7 @@ async def _stream_turn_reply(
                             if not session.register_segments(turn_id, epoch, [sentence], stream_complete=False):
                                 return
                             segment_id += 1
-                            tag = {
-                                "mode": mode,
-                                "mode_epoch": epoch,
-                                "turn_id": turn_id,
-                                "segment_id": segment_id,
-                            }
-                            if obs_id is not None:
-                                tag["obs_id"] = obs_id
+                            tag = {**scope, "segment_id": segment_id}
                             await ws.send_json(
                                 {"type": "segment.begin", **tag, "text": sentence, "sample_rate": sample_rate}
                             )
@@ -349,25 +394,25 @@ async def _stream_turn_reply(
                     await ws.send_json({"type": "segment.end", **tag, "total_samples": total_samples})
                     if current():
                         session.mark_segment_stream_complete(turn_id, epoch, segment_id)
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        # Never log raw exception message strings (may echo private prompt snippets)
-        session.log_event("provider.failed", error=type(exc).__name__)
+
+    async def deliver_audio():
+        try:
+            await play_audio()
+        except Exception as exc:
+            await report(exc, "tts")
+
+    timing_token = turn_timing.set(mark)
+    speaker = asyncio.create_task(deliver_audio())
+    try:
+        # Start the model request in this turn immediately; a slow or failed
+        # audio worker must never stall reading and publishing its next sentence.
+        await publish_text()
+        await speaker
         if current():
-            try:
-                await ws.send_json(
-                    {
-                        "type": "turn.error",
-                        "mode": mode,
-                        "mode_epoch": epoch,
-                        "turn_id": turn_id,
-                        "error": type(exc).__name__,
-                    }
-                )
-            except Exception:
-                pass
+            await ws.send_json({"type": "turn.done", **scope, "segment_count": text_count})
     finally:
+        speaker.cancel()
+        await asyncio.gather(speaker, return_exceptions=True)
         turn_timing.reset(timing_token)
         # Explicit numeric-only allowlist, separate from the session event schema.
         logging.getLogger("uvicorn.error.presence.timing").info(
@@ -435,15 +480,11 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     speaking_obs: str | None = None
     local_vision_tasks: dict[str, asyncio.Task[None]] = {}
 
-    await ws.send_json(
-        _mode_state_message(
-            session.state_snapshot(),
-            is_controller=is_ctrl,
-            control_token=issued_token if is_ctrl else None,
-        )
-    )
-
     try:
+        await ws.send_json(
+            _mode_state_message(session.state_snapshot(), is_controller=is_ctrl,
+                                control_token=issued_token if is_ctrl else None)
+        )
         while True:
             msg = await ws.receive_json()
             received_at = perf_counter()
@@ -452,6 +493,22 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             msg_type = msg.get("type")
             epoch = _safe_int(msg.get("mode_epoch"), 0)
             obs_id = str(msg.get("obs_id", "")).strip()
+
+            if msg_type == "control.reclaim":
+                if not _is_loopback_client(ws) or (origin and not is_loopback_url(origin)):
+                    reason = "loopback_required"
+                else:
+                    token = session.reclaim_controller(conn_id, set(_connected_clients))
+                    if token is not None:
+                        await ws.send_json({"type": "control.granted", "control_token": token,
+                                            "mode_epoch": session.mode_epoch})
+                        await _broadcast_mode_state(session.state_snapshot())
+                        continue
+                    reason = "controller_online"
+                await ws.send_json({"type": "control.denied", "action": msg_type, "reason": reason,
+                                    "controller_online": session.active_controller_conn_id in _connected_clients,
+                                    "mode_epoch": session.mode_epoch})
+                continue
 
             if msg_type == "control.auth":
                 provided_token = str(msg.get("control_token", "")).strip()
@@ -569,7 +626,8 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 session.schedule_summary(adapters.summarize_private)
 
                 def _can_send(tid: int = turn_id, ep: int = turn_epoch, dm: str = turn_mode) -> bool:
-                    return session.mode == dm and session.is_active_turn(tid, ep)
+                    return (session.mode == dm and session.is_active_turn(tid, ep)
+                            and (dm != "private" or session.is_controller(conn_id)))
 
                 async def _on_http(
                     url: str,
@@ -612,6 +670,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                         ),
                         mode=turn_mode,
                         started_at=received_at,
+                        owner_conn_id=conn_id,
                     )
                 )
                 _track_reply_task(local_active_task)
@@ -680,12 +739,14 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     ),
                 )
                 local_active_task = asyncio.create_task(
-                    _stream_turn_reply(ws, turn_id, epoch, sentences_iter, "private", obs_id, started_at=received_at)
+                    _stream_turn_reply(ws, turn_id, epoch, sentences_iter, "private", obs_id,
+                                       started_at=received_at, owner_conn_id=conn_id)
                 )
                 _track_reply_task(local_active_task)
     except WebSocketDisconnect:
         pass
     finally:
+        was_controller = session.is_controller(conn_id)
         _connected_clients.pop(conn_id, None)
         # Release active conn binding while keeping persisted controller_token_hash in SQLite
         session.release_controller_connection(conn_id)
@@ -701,3 +762,5 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        if was_controller and _connected_clients:
+            await _broadcast_mode_state(session.state_snapshot())
