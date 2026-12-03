@@ -121,11 +121,11 @@ def _downmix(raw: bytes, channels: int) -> bytes:
     return mono.tobytes()
 
 
-async def _read_wav_pcm(parts: AsyncIterator[bytes], chunk_samples: int) -> AsyncIterator[tuple[bytes, int]]:
+async def _read_wav_pcm(parts: AsyncIterator[bytes], chunk_samples: int, *, native_chunks: bool = False) -> AsyncIterator[tuple[bytes, int]]:
     """Read exactly one header or output block, even when HTTP splits a sample or pads a chunk."""
     pending = memoryview(b"")
 
-    async def read(size: int) -> bytes:
+    async def read(size: int, frame: int = 0) -> bytes:
         nonlocal pending
         result = bytearray()
         while len(result) < size:
@@ -135,8 +135,14 @@ async def _read_wav_pcm(parts: AsyncIterator[bytes], chunk_samples: int) -> Asyn
                     break
                 pending = memoryview(part)
             n = min(size - len(result), len(pending))
+            # A native packet can be smaller than the output block limit. Deliver all
+            # its complete frames now, retaining any partial sample for the next read.
+            if frame and len(result) + n >= frame:
+                n -= (len(result) + n) % frame
             result.extend(pending[:n])
             pending = pending[n:]
+            if frame and len(result) >= frame:
+                break
         return bytes(result)
 
     async def exact(size: int) -> bytes:
@@ -158,12 +164,12 @@ async def _read_wav_pcm(parts: AsyncIterator[bytes], chunk_samples: int) -> Asyn
             unknown = size == 0xffffffff
             while unknown or size:
                 n = chunk_samples * width if unknown else min(size, chunk_samples * width)
-                block = await read(n)
+                block = await read(n, width if unknown and native_chunks else 0)
                 if len(block) % width or (not unknown and len(block) != n):
                     raise ValueError("Incomplete WAV frames")
                 if block:
                     yield _downmix(block, channels), rate
-                if len(block) < n:
+                if not block or (len(block) < n and not (unknown and native_chunks)):
                     break
                 if not unknown:
                     size -= n
@@ -239,6 +245,10 @@ class ModelAdapters:
             raise RuntimeError(
                 f"PROVIDER_MODE=local blocks non-loopback {channel} endpoint: {url}"
             )
+
+    @property
+    def uses_jingjing_chunks(self) -> bool:
+        return self.cfg.tts_provider == "jingjing" and is_loopback_url(self.cfg.tts_base_url)
 
     def _assert_voice_target_allowed(self, url: str, provider_name: str) -> None:
         # Both local and replay modes prohibit sending speech text to non-loopback cloud TTS endpoints
@@ -480,12 +490,15 @@ class ModelAdapters:
             "response_format": "wav",
             "speed": self.cfg.tts_speed,
         }
+        if self.uses_jingjing_chunks:
+            payload.update(stream=True, stream_mode="chunks")
         async with httpx.AsyncClient(timeout=180.0, trust_env=not is_loopback_url(url), follow_redirects=False) as client:
             _mark("tts_request_ms")
             async with client.stream("POST", url, headers=headers, json=payload) as resp:
                 resp.raise_for_status()
+                native_chunks = self.uses_jingjing_chunks and resp.headers.get("X-Stream-Mode") == "chunks"
                 async with aclosing(resp.aiter_bytes()) as body:
-                    async with aclosing(_read_wav_pcm(body, chunk_samples)) as pcm:
+                    async with aclosing(_read_wav_pcm(body, chunk_samples, native_chunks=native_chunks)) as pcm:
                         async for block in pcm:
                             yield block
 

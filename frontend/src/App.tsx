@@ -391,6 +391,13 @@ export default function App() {
         setSnapshot(msg);
         return;
       }
+      if (msg.type === "turn.stage") {
+        if (firstSpeech.onStage(msg, {
+          epoch: epochRef.current, mode: modeRef.current, controller: isControllerRef.current,
+          turnFloor: minAcceptedTurnIdRef.current, lastTurn: lastKnownTurnIdRef.current,
+        }, stopWaitingTurn)) lastKnownTurnIdRef.current = msg.turn_id;
+        return;
+      }
       if (msg.type === "control.denied") {
         if (msg.action === "user.message") { firstSpeech.clear(); performanceTrack.listen(); }
         setTurnError(

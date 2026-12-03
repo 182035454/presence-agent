@@ -212,18 +212,22 @@ _TIMING_FIELDS = frozenset({
 })
 
 
-async def _prefetch_phrases(sentences, current, mark):
-    """One current phrase and one lookahead. Each lookahead reads only its first PCM block."""
+async def _prefetch_phrases(sentences, current, mark, first_phrase_ready):
+    """Look ahead one phrase. Only independent audio providers also prime its first PCM block."""
     opened = set()
     pending = None
 
-    async def next_phrase(prime):
+    async def next_phrase(prime, *, first=False):
         if not current():
             return None
         sentence = await anext(sentences, None)
         if sentence is None or not current():
             return None
         mark("first_phrase_ms")
+        if first:
+            await first_phrase_ready()
+            if not current():
+                return None
         audio = _voice_chunks_with_rate(sentence)
         opened.add(audio)
         first_block = None
@@ -242,10 +246,13 @@ async def _prefetch_phrases(sentences, current, mark):
     async with aclosing(sentences):
         try:
             # Start SSE in the turn task immediately. Only the lookahead needs a worker.
-            item = await next_phrase(False) if current() else None
+            # Native Jingjing requests share one mutable GPU decoder. Prefetch the
+            # next text, but let the current HTTP stream drain before opening another.
+            prime_audio = not getattr(adapters, "uses_jingjing_chunks", False)
+            item = await next_phrase(False, first=True) if current() else None
             while item is not None and current():
                 sentence, first_block, audio = item
-                pending = asyncio.create_task(next_phrase(True))
+                pending = asyncio.create_task(next_phrase(prime_audio))
                 async with aclosing(chunks(first_block, audio)) as stream:
                     yield sentence, stream
                 await audio.aclose()
@@ -284,9 +291,17 @@ async def _stream_turn_reply(
         if name in _TIMING_FIELDS and name not in timings:
             timings[name] = round((perf_counter() - started) * 1000, 3)
 
+    async def first_phrase_ready():
+        if current():
+            stage = {"type": "turn.stage", "mode": mode, "mode_epoch": epoch,
+                     "turn_id": turn_id, "stage": "synthesizing"}
+            if obs_id is not None:
+                stage["obs_id"] = obs_id
+            await ws.send_json(stage)
+
     timing_token = turn_timing.set(mark)
     try:
-        async with aclosing(_prefetch_phrases(sentences, current, mark)) as phrases:
+        async with aclosing(_prefetch_phrases(sentences, current, mark, first_phrase_ready)) as phrases:
             segment_id = 0
             async for sentence, stream in phrases:
                 if not current():

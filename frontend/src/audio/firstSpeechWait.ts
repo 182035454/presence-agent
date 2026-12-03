@@ -1,5 +1,7 @@
 export type SpeechWaitPhase = "idle" | "thinking" | "preparing";
-type PendingRequest = { epoch: number; afterTurn: number };
+type PendingRequest = { epoch: number; afterTurn: number; preparing: boolean };
+type StageMessage = { stage?: string; mode?: string; mode_epoch?: number; turn_id?: number; obs_id?: string };
+type WaitScope = { mode: string; epoch: number; controller: boolean; turnFloor: number; lastTurn: number };
 
 // A request can be interrupted before the first server turn ID or PCM packet arrives.
 export class FirstSpeechWait {
@@ -13,12 +15,33 @@ export class FirstSpeechWait {
   start(epoch: number, afterTurn: number) {
     this.finish();
     this.cancelled = this.cancelled.filter(r => r.epoch === epoch);
-    const request = { epoch, afterTurn };
+    const request = { epoch, afterTurn, preparing: false };
     this.request = request;
     this.notify("thinking");
     this.timer = setTimeout(() => {
-      if (this.request === request) this.notify("preparing");
+      if (this.request === request) this.prepare(request);
     }, 3000);
+  }
+
+  private prepare(request: PendingRequest) {
+    if (request.preparing) return;
+    clearTimeout(this.timer);
+    request.preparing = true;
+    this.notify("preparing");
+  }
+
+  onStage(msg: StageMessage, scope: WaitScope, stopWaitingTurn: (epoch: number, turn: number) => boolean) {
+    const turn = msg.turn_id;
+    if (msg.stage !== "synthesizing" || msg.mode !== scope.mode || msg.mode_epoch !== scope.epoch ||
+        msg.obs_id !== undefined || (scope.mode === "private" && !scope.controller) ||
+        typeof turn !== "number" || !Number.isSafeInteger(turn) || turn <= scope.turnFloor || turn < scope.lastTurn) {
+      return false;
+    }
+    if (stopWaitingTurn(scope.epoch, turn)) return true;
+    const request = this.request;
+    if (!request || request.epoch !== scope.epoch || turn <= request.afterTurn) return false;
+    this.prepare(request);
+    return true;
   }
 
   interrupt(epoch: number) {

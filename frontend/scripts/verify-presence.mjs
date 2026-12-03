@@ -978,3 +978,40 @@ test("首音等待满三秒显示准备状态，首句、替换、未获轮次�
   wait.clear();wait.start(2,0);assert.ok(!wait.interrupt(1));wait.clear();
   t.mock.timers.tick(5000);assert.equal(states.at(-1),"idle");
 });
+
+
+test("服务端合成阶段即时切换、等待期打断和跨轮隔离", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const states = [], stopped = [];
+  const wait = new FirstSpeechWait(value => states.push(value));
+  const scope = { mode: "private", epoch: 2, controller: true, turnFloor: 3, lastTurn: 3 };
+  const event = { stage: "synthesizing", mode: "private", mode_epoch: 2, turn_id: 4 };
+  const cancel = (epoch, turn) => {
+    if (!wait.takeCancelledTurn(epoch, turn)) return false;
+    stopped.push(turn);
+    return true;
+  };
+  wait.start(2, 3);
+  for (const bad of [{mode:"public"}, {mode_epoch:1}, {turn_id:3}, {turn_id:4.5},
+                     {stage:"other"}, {obs_id:"different request"}]) {
+    assert.equal(wait.onStage({...event, ...bad}, scope, cancel), false);
+  }
+  assert.equal(wait.onStage(event, {...scope, controller:false}, cancel), false);
+  assert.equal(wait.onStage(event, {...scope, lastTurn:5}, cancel), false);
+  assert.deepEqual(states, ["thinking"]);
+  t.mock.timers.tick(64);
+  assert.ok(wait.onStage(event, scope, cancel));
+  wait.onStage(event, scope, cancel);
+  t.mock.timers.tick(3000);
+  assert.deepEqual(states, ["thinking","preparing"]);
+  wait.clear();
+  assert.equal(wait.onStage(event, scope, cancel), false);
+  wait.start(2,4);
+  assert.ok(wait.interrupt(2)); // old request, still awaiting its turn ID
+  wait.start(2,4);
+  assert.ok(wait.onStage({...event, turn_id:5}, {...scope,turnFloor:4}, cancel));
+  assert.deepEqual(stopped,[5]);
+  assert.equal(states.at(-1),"thinking");
+  assert.ok(wait.onStage({...event, turn_id:6}, {...scope,turnFloor:5}, cancel));
+  assert.equal(states.at(-1),"preparing");
+});

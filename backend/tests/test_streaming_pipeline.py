@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import json
 import struct
 from contextlib import aclosing
 
@@ -10,9 +11,10 @@ from app.config import Settings
 from app.providers import ModelAdapters
 
 
+@pytest.mark.parametrize("provider", ["jingjing", "openai"])
 @pytest.mark.parametrize("rate,channels", [(24000, 1), (32000, 3)])
 @pytest.mark.parametrize("unknown", [True, False])
-def test_native_pcm_before_tail_with_fragmented_wav(monkeypatch, rate, channels, unknown):
+def test_native_pcm_before_tail_with_fragmented_wav(monkeypatch, rate, channels, unknown, provider):
     async def run():
         released = asyncio.Event()
         ended = asyncio.Event()
@@ -33,10 +35,19 @@ def test_native_pcm_before_tail_with_fragmented_wav(monkeypatch, rate, channels,
             async def aclose(self):
                 ended.set()
 
+        def endpoint(request):
+            body = json.loads(request.content)
+            expected = {"model", "input", "voice", "response_format", "speed"}
+            if provider == "jingjing":
+                expected.update(("stream", "stream_mode"))
+                assert body["stream"] is True and body["stream_mode"] == "chunks"
+            assert set(body) == expected
+            return httpx.Response(200, stream=Slow())
+
         client = httpx.AsyncClient
         monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(
-            transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=Slow())), **kw))
-        adapter = ModelAdapters(Settings(provider_mode="local", tts_provider="openai"))
+            transport=httpx.MockTransport(endpoint), **kw))
+        adapter = ModelAdapters(Settings(provider_mode="local", tts_provider=provider))
         async with aclosing(adapter.stream_voice_pcm_with_rate("测试", chunk_samples=3)) as stream:
             first = await asyncio.wait_for(anext(stream), 1)
             assert first == (0, base64.b64encode(struct.pack("<h", 100 + (channels-1)//2)*3).decode(), 3, rate)
@@ -241,4 +252,124 @@ def test_voice_websocket_pins_loopback_host_and_disables_environment_proxy(mode,
     with pytest.raises(ConnectionError):
         asyncio.run(anext(adapter.stream_voice_pcm("test")))
     assert seen.get("host") == "127.0.0.1" and seen["proxy"] is None
+
+
+
+@pytest.mark.parametrize("scenario", ["private", "public", "observation", "expired", "obs_revoked", "during_send", "no_phrase"])
+def test_stage_is_scoped_text_free_and_before_first_synthesis(monkeypatch, scenario):
+    from types import SimpleNamespace
+    from app import main
+
+    async def run():
+        mode = "public" if scenario == "public" else "private"
+        obs = "obs-scope" if scenario in ("observation", "obs_revoked") else None
+        active = True
+        events, calls = [], []
+        current = SimpleNamespace(mode=mode, is_active_turn=lambda t, e: active and (t, e) == (7, 3),
+                                  can_accept_observation=lambda o, e: scenario != "obs_revoked" and (o, e) == (obs, 3),
+                                  register_segments=lambda *a, **k: True, mark_segment_stream_complete=lambda *a: None,
+                                  log_event=lambda *a, **k: None)
+        monkeypatch.setattr(main, "session", current)
+        async def phrases():
+            nonlocal active
+            if scenario == "no_phrase":
+                return
+            if scenario == "expired":
+                active = False
+            yield "PRIVATE-MARKER"
+            yield "second"
+
+        async def voice(text):
+            calls.append(text)
+            assert events and events[0]["type"] == "turn.stage"
+            yield 0, "AAA=", 1, 32000
+
+        async def send(message):
+            nonlocal active
+            events.append(message)
+            if message["type"] == "turn.stage":
+                assert not calls
+                if scenario == "during_send":
+                    active = False
+                await asyncio.sleep(0)
+
+        monkeypatch.setattr(main, "_voice_chunks_with_rate", voice)
+        await main._stream_turn_reply(SimpleNamespace(send_json=send), 7, 3, phrases(), mode, obs)
+        if scenario in ("expired", "obs_revoked", "no_phrase"):
+            assert not events and not calls
+            return
+        tag = {"type": "turn.stage", "mode": mode, "mode_epoch": 3, "turn_id": 7, "stage": "synthesizing"}
+        if obs:
+            tag["obs_id"] = obs
+        assert [e for e in events if e["type"] == "turn.stage"] == [tag]
+        if scenario == "during_send":
+            assert not calls and events == [tag]
+        else:
+            assert len(calls) == 2
+    asyncio.run(run())
+
+
+
+def test_jingjing_short_first_packet_precedes_delayed_native_tail(monkeypatch):
+    async def run():
+        release = asyncio.Event()
+        async def body():
+            yield bytes.fromhex("52494646ffffffff57415645666d74201000000001000100007d000000fa00000200100064617461ffffffff")
+            yield b"\x01"
+            yield b"\x00\x02\x00\x03"
+            await release.wait()
+            yield b"\x00"
+        native = httpx.AsyncClient
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: native(transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, headers={"X-Stream-Mode":"chunks"}, content=body())), **kw))
+        adapter = ModelAdapters(Settings(provider_mode="local", tts_provider="jingjing"))
+        async with aclosing(adapter._openai_speech_pcm("短首块", 2400)) as stream:
+            assert await asyncio.wait_for(anext(stream), .7) == (b"\x01\x00\x02\x00", 32000)
+            release.set()
+            assert [x async for x in stream] == [(b"\x03\x00", 32000)]
+    asyncio.run(run())
+
+
+def test_remote_cloud_compat_endpoint_gets_standard_fields(monkeypatch):
+    async def run():
+        def endpoint(req):
+            assert req.url.host == "example.invalid"
+            assert set(json.loads(req.content)) == {"model","voice","speed","response_format","input"}
+            return httpx.Response(401)
+        native = httpx.AsyncClient
+        monkeypatch.setattr(httpx,"AsyncClient",lambda **kw: native(transport=httpx.MockTransport(endpoint),**kw))
+        adapter = ModelAdapters(Settings(provider_mode="cloud",tts_provider="jingjing",tts_base_url="https://example.invalid/v1"))
+        with pytest.raises(httpx.HTTPStatusError):
+            await anext(adapter._openai_speech_pcm("fixture",1))
+    asyncio.run(run())
+
+
+def test_jingjing_lookahead_reads_text_without_holding_next_gpu_stream(monkeypatch):
+    from app import main
+
+    async def run():
+        adapter = ModelAdapters(Settings(provider_mode="local", tts_provider="jingjing"))
+        monkeypatch.setattr(main, "adapters", adapter)
+        text_ready, opened = [], []
+        async def sentences():
+            for item in ("one", "two"):
+                text_ready.append(item)
+                yield item
+        async def audio(sentence):
+            opened.append(sentence)
+            yield 0, "AAA=", 1, 32000
+            yield 1, "AAA=", 2, 32000
+        async def first():
+            pass
+        monkeypatch.setattr(main,"_voice_chunks_with_rate",audio)
+        async with aclosing(main._prefetch_phrases(sentences(), lambda: True, lambda _: None, first)) as pairs:
+            for idx in (1,2):
+                text, stream = await anext(pairs)
+                async with aclosing(stream):
+                    assert await anext(stream) == (0,"AAA=",1,32000)
+                    await asyncio.sleep(0)
+                    assert text_ready == ["one","two"]
+                    assert opened == ["one","two"][:idx]
+                    assert len([x async for x in stream]) == 1
+    asyncio.run(run())
 
