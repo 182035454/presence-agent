@@ -20,6 +20,7 @@ from uuid import uuid4
 import wave
 
 import httpx
+from PIL import Image
 from websockets.asyncio.client import connect
 
 from .config import Settings, is_loopback_url
@@ -27,6 +28,39 @@ from .facts import is_question_text, topic_query_slots
 from .state import SUMMARY_SYSTEM_PROMPT, UNCERTAIN_VISION
 
 SAMPLE_RATE = 24000
+
+
+def _visible_crop_type(encoded: str) -> str | None:
+    """A bounded in-memory check for empty frames before paying for object recognition."""
+    if len(encoded) > 4 * 1024 * 1024:
+        return None
+    try:
+        with Image.open(io.BytesIO(base64.b64decode(encoded, validate=True)), formats=("JPEG", "PNG")) as image:
+            if image.width * image.height > 2048**2:
+                return None
+            mime = Image.MIME[image.format]
+            image.draft("RGB", (96, 96))
+            with image.convert("RGB").resize((32, 32), Image.Resampling.BOX) as sample:
+                ranges = sample.getextrema()
+                if max(hi for _, hi in ranges) < 12 or max(hi - lo for lo, hi in ranges) < 8:
+                    return None
+                pixels = sample.load()
+                # A defocused wash may span the whole brightness range. Require
+                # a short visible edge, ignoring both frame borders and lone bad pixels.
+                edges = 0
+                for y in range(1, 31):
+                    for x in range(1, 31):
+                        for a, b in ((pixels[x-1, y], pixels[x+1, y]), (pixels[x, y-1], pixels[x, y+1])):
+                            if any(abs(l - 2 * m + r) >= 6 for l, m, r in zip(a, pixels[x, y], b)):
+                                edges += 1
+                                if edges >= 8:
+                                    return mime
+                                break
+            return None
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+
+
 SENTENCE_END = re.compile(r'''(?:[。！？!?；;\n]+|(?<!\d)\.|\.(?=\D))[”’」』"']*''')
 FIRST_COMMA = re.compile(r"[，、]|(?<![0-9]),(?![0-9])")
 MIN_OPENING_CHARS = 5
@@ -400,9 +434,10 @@ class ModelAdapters:
                 return VisionResult(summary="一本书，能看到封面。", suggested_reply="你手里的书我看到了，最近在读它吗？")
             return VisionResult(summary="不确定（离线演示没有识别这张照片）。", suggested_reply="接入视觉模型后，我就能看看你手里的东西。")
 
-        if not crop_b64.strip():
+        mime = await asyncio.to_thread(_visible_crop_type, crop_b64)
+        if not mime:
             return VisionResult(
-                summary="不确定（未收到画面）",
+                summary="不确定（未收到可辨认的画面）",
                 suggested_reply="我刚才没看清你拿的东西，能再靠近镜头一点给我看看吗？",
             )
 
@@ -423,12 +458,13 @@ class ModelAdapters:
                             "type": "text",
                             "text": (
                                 f"请辨认用户手里展示的物品（类别提示：{label}）。忽略人物和背景，用一句中文说出物品名称和确实看清的外观细节"
-                                "（颜色、材质、图案等）；如果画面模糊看不清，直接回答“不确定”，不要编造。"
+                                "（颜色、材质、图案等）。如果画面全黑、过暗、空白或模糊看不清具体物体，"
+                                "只回复“不确定”，绝不猜测或编造。类别提示不能作为识别依据。"
                             ),
                         },
                         {
                             "type": "image_url",
-                            "image_url": {"url": f"data:image/jpeg;base64,{crop_b64}"},
+                            "image_url": {"url": f"data:{mime};base64,{crop_b64}"},
                         },
                     ],
                 }
@@ -441,7 +477,7 @@ class ModelAdapters:
             detail = resp.json()["choices"][0]["message"]["content"].strip()
             if not detail or UNCERTAIN_VISION.search(detail):
                 return VisionResult(
-                    summary=detail or "不确定",
+                    summary="不确定",
                     suggested_reply="画面有点模糊我没太看清，能再拿近一点吗？",
                 )
             return VisionResult(summary=detail, suggested_reply=f"我凑近看清了，{detail}")

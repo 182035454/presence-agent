@@ -1,10 +1,11 @@
 import * as THREE from "three";
-import { mouthWeights, PMX_MOUTH, type MouthFrame } from "../audio/lipSyncEngine.ts";
+import { mouthWeights, type MouthFrame } from "../audio/lipSyncEngine.ts";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { VRMLoaderPlugin, VRMUtils, type VRM, type VRMHumanBoneName } from "@pixiv/three-vrm";
 import { VRMLookAtQuaternionProxy } from "@pixiv/three-vrm-animation";
 import type { MmdPhysicsProfile, PhysicsStats } from "./pmxPhysicsProfile.ts";
 import { bindPmxFace, bindVrmFace, unitWeight, type RigEmotion } from "./faceBindings.ts";
+import { bindPmxMouth } from "./pmxMouth.ts";
 
 export interface AvatarSource { format: "vrm" | "pmx"; url: string; name: string; profile?: MmdPhysicsProfile }
 
@@ -67,22 +68,27 @@ async function mmdRig(mesh: THREE.SkinnedMesh, profile: MmdPhysicsProfile = "por
   const { loadMmdPhysics } = await import("./mmdPhysics.ts");
   let physics: Awaited<ReturnType<typeof loadMmdPhysics>> | undefined = await loadMmdPhysics(mesh, profile);
   const morphs = new Map(Object.entries(mesh.morphTargetDictionary ?? {}).map(([name, index]) => [normalize(name), index]));
-  const mouthIndex = morphs.get("あ") ?? morphs.get("a") ?? morphs.get("啊");
+  const bones = getMmdBones(mesh);
+  const bindPoint = (eye: THREE.Bone) => new THREE.Vector3().setFromMatrixPosition(
+    mesh.skeleton.boneInverses[mesh.skeleton.bones.indexOf(eye)].clone().invert());
+  const vowels = bindPmxMouth(mesh, morphs, bones.leftEye && bones.rightEye ?
+    bindPoint(bones.leftEye).distanceTo(bindPoint(bones.rightEye)) : 0);
+  const mouthIndex = vowels.get("あ");
   let usingVowels = false;
   const blinkIndex = morphs.get("まばたき") ?? morphs.get("眨眼") ?? morphs.get("blink");
-  const face = bindPmxFace(mesh, morphs, [mouthIndex, blinkIndex, ...Object.values(PMX_MOUTH).map(name => morphs.get(name))]);
+  const face = bindPmxFace(mesh, morphs, [blinkIndex, ...vowels.values()]);
   return {
-    root: mesh, bones: getMmdBones(mesh), physicsStats: physics.stats,
+    root: mesh, bones, physicsStats: physics.stats,
     express(mouth, blink, happy, emotion) {
       if (typeof mouth === "number") {
         if (usingVowels) for (const key of ["い", "う", "え", "お"]) {
-          const index = morphs.get(key);
+          const index = vowels.get(key);
           if (index !== undefined) mesh.morphTargetInfluences![index] = 0;
         }
         if (mouthIndex !== undefined) mesh.morphTargetInfluences![mouthIndex] = unitWeight(mouth);
       } else {
         for (const [key, weight] of Object.entries(mouthWeights(mouth, "pmx"))) {
-          const index = key === "あ" ? mouthIndex : morphs.get(key);
+          const index = vowels.get(key);
           if (index !== undefined) mesh.morphTargetInfluences![index] = weight;
         }
       }
@@ -91,7 +97,7 @@ async function mmdRig(mesh: THREE.SkinnedMesh, profile: MmdPhysicsProfile = "por
       face.clear();
       face.apply(happy, emotion);
     },
-    update(delta) { physics?.update(delta); },
+    update(delta) { limitPortraitPose(mesh); physics?.update(delta); },
     resetPhysics() { physics?.reset(); },
     dispose() {
       if (!physics) return;
@@ -160,6 +166,7 @@ export async function loadAvatar(source: AvatarSource, lookTarget: THREE.Object3
       expressions?.setValue("blinkRight", blinkBoth ? 0 : lid);
     },
     update(delta) {
+      limitPortraitPose(vrm.scene);
       face.beforeUpdate();
       vrm.update(delta);
       face.apply(smile, mood);
@@ -169,6 +176,19 @@ export async function loadAvatar(source: AvatarSource, lookTarget: THREE.Object3
 
 function localAxis(bone: THREE.Object3D, direction: THREE.Vector3) {
   return direction.applyQuaternion(bone.getWorldQuaternion(new THREE.Quaternion()).invert());
+}
+
+type JointLimit = { bone: THREE.Object3D; rest: THREE.Quaternion; radians: number };
+const portraitLimits = new WeakMap<THREE.Object3D, JointLimit[]>();
+function limitPortraitPose(root: THREE.Object3D) {
+  const limits = portraitLimits.get(root);
+  if (!limits) return;
+  // Also bound the final composition of mocap, tracking, and speaking gestures
+  // before spring bones or Bullet follow it. Never write to attachment bones.
+  for (const { bone, rest, radians } of limits) {
+    const distance = bone.quaternion.angleTo(rest);
+    if (distance > radians) bone.quaternion.rotateTowards(rest, distance - radians);
+  }
 }
 
 export function relaxArms(rig: AvatarRig) {
@@ -196,6 +216,16 @@ export function relaxArms(rig: AvatarRig) {
     }
   }
   rig.rest = rest;
+  const limits: JointLimit[] = [];
+  for (const [name, degrees] of Object.entries({
+    spine: 6, chest: 9, upperChest: 5, neck: 12, head: 16,
+    leftShoulder: 4, rightShoulder: 4, leftUpperArm: 9, rightUpperArm: 9,
+    leftLowerArm: 12, rightLowerArm: 12,
+  })) {
+    const bone = bones[name as Joint];
+    if (bone) limits.push({ bone, rest: bone.quaternion.clone(), radians: THREE.MathUtils.degToRad(degrees) });
+  }
+  portraitLimits.set(rig.root, limits);
 }
 
 const deltaRotation = new THREE.Quaternion();

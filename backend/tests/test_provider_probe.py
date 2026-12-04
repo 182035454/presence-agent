@@ -202,6 +202,49 @@ def test_aggregate_deadline(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_round1_bug10_unicode_model_and_voice_names_survive_the_probe():
+    names = {"chat": "文字模型-甲2", "vision": "图像模型-乙3", "tts": "语音模型-丙4"}
+    voice = "温柔"
+    cfg = config("local", "openai", chat_model=names["chat"], vision_model=names["vision"],
+                 tts_model=names["tts"], tts_voice=voice, stt_base_url="")
+
+    def exchange(url, kind, headers):
+        if kind == "speech":
+            return 204, {}, b""
+        assert kind == "models"
+        catalog = {"data": [{"id": names["chat"]}, {"id": names["vision"]}]}
+        return 200, {}, json.dumps(catalog, ensure_ascii=False).encode()
+
+    result = run(cfg, exchange)
+    rows = result["providers"]
+    assert {k: (row["model"], row["status"]) for k, row in rows.items()} == {
+        k: (name, "ready") for k, name in names.items()
+    }
+    assert rows["tts"]["voice"] == voice
+
+
+@pytest.mark.parametrize("identifier", [
+    pytest.param("safe-fixture-probe-947-v2", id="ascii-embedded-secret"),
+    pytest.param("测试-FiXtUrE-PrObE-947-音色", id="embedded-secret"),
+    pytest.param("音色-ＦＩＸＴＵＲＥ-ＰＲＯＢＥ-９４７-乙", id="fullwidth-embedded-secret"),
+    pytest.param("测试音色\n伪造换行", id="newline"),
+    pytest.param("测试音色\u202e倒序", id="bidi-control"),
+    pytest.param("音" * 193, id="too-long"),
+    pytest.param("sk-测试", id="key-prefix"),
+    pytest.param("Bearer中文", id="auth-prefix"),
+])
+def test_round1_bug10_unsafe_identifiers_are_never_published(identifier, caplog):
+    secret = "fixture-probe-947"
+    cfg = config("local", "openai", chat_model=identifier, vision_model=identifier,
+                 tts_model=identifier, tts_voice=identifier, admin_reset_token=secret, stt_base_url="")
+    caplog.set_level(logging.DEBUG)
+    result = run(cfg, forbidden)
+    rows = result["providers"]
+    assert all(row["model"] is None for row in rows.values()) and rows["tts"]["voice"] is None
+    public = json.dumps(result, ensure_ascii=False) + caplog.text
+    assert secret not in public.casefold() and identifier not in public
+
+
 def test_route_uses_client_peer_and_leaves_health_light(monkeypatch):
     calls = []
     async def fake(cfg):

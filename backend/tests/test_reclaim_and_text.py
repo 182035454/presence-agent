@@ -453,6 +453,7 @@ def test_replay_answers_the_asked_budget_even_after_forgetting_another(backend):
 
 def test_real_controller_binding_guards_http_audio_through_cut_disconnect_and_reclaim(backend, monkeypatch, tmp_path):
     import io
+    import math
     import wave
 
     cfg = Settings(data_dir=tmp_path, provider_mode="replay", tts_provider="synthetic",
@@ -461,7 +462,8 @@ def test_real_controller_binding_guards_http_audio_through_cut_disconnect_and_re
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wav:
         wav.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
-        wav.writeframes(bytes(320))
+        period = struct.pack("<80h", *(round(6000 * math.sin(math.tau * i / 80)) for i in range(80)))
+        wav.writeframes(period * 80)
     audio = buf.getvalue()
 
     async def run():

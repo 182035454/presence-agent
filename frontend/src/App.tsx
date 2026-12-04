@@ -44,7 +44,7 @@ type MemoryItem = { slot_key: string; content: string };
 const providerErrors: Record<string, string> = {
   missing_key: "未填写服务密钥",
   auth_rejected: "认证失败，请检查密钥和访问权限",
-  model_not_listed: "服务的模型列表中没有配置的模型",
+  model_not_listed: "模型未出现在服务的模型列表中（部分平台如智谱仍可能直接可用）",
   tls_required: "带密钥的远程连接需要 HTTPS 或 WSS",
   missing_key_synthetic_fallback: "未填写百炼语音密钥，已改用离线节奏音",
   invalid_endpoint: "服务地址格式有误",
@@ -462,7 +462,7 @@ export default function App() {
   }, [faceState, calibration]);
 
   // Connect WebSocket & PCM Player
-  useEffect(() => {
+  const openSession = useCallback(() => {
     let firstSnapshot = true;
     let retryTimer: number | undefined;
     let failedVoiceTurn = 0;
@@ -734,6 +734,7 @@ export default function App() {
       handsFree.stop();
       publicSttToken.current = "";
       firstSpeech.clear();
+      ws.onopen = null;
       ws.onclose = null;
       ws.onmessage = null;
       performanceTrack.cancel();
@@ -742,6 +743,15 @@ export default function App() {
       ws.close();
     };
   }, [connectionAttempt, cancelSpeech, endObject, objectVisible, purgePrivateUi, send, performanceTrack, clearPlaybackUi, firstSpeech, stopWaitingTurn, closeMemory, handsFree, finishObservation]);
+
+  useEffect(() => {
+    // StrictMode runs setup/cleanup/setup synchronously. Only the surviving
+    // mount may create a socket and consume a first-time controller grant.
+    let mounted = true;
+    let close: (() => void) | undefined;
+    queueMicrotask(() => { if (mounted) close = openSession(); });
+    return () => { mounted = false; close?.(); };
+  }, [openSession]);
 
   const sendMessage = (textOverride?: string) => {
     if (sendText(textOverride ?? input, epochRef.current)) {
@@ -1174,8 +1184,8 @@ export default function App() {
             onCompositionUpdate={() => { if (!waitingForSpeech) performanceTrack.listen(); interactionTick.current++; }}
             placeholder={
               snapshot.mode === "private"
-                ? "私聊输入（按回车发送，播报中探头会立刻停声）..."
-                : "公开模式输入（私密记忆已隔离）..."
+                ? "私聊输入，回车发送"
+                : "公开输入，回车发送"
             }
           />
           {(speaking || waitingForSpeech) && canChat && <button type="button" className="warn-btn" onClick={manualInterrupt} title="Esc">打断</button>}

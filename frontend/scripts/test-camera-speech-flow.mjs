@@ -148,6 +148,7 @@ for (const [channel, status, errorCode, meaning] of [
     const copy = renderedText(row).replace(renderedText(heading), '').replaceAll(errorCode, '');
     assert.match(copy, /\p{Script=Han}/u, errorCode + ' should have a Chinese explanation');
     assert.match(copy, meaning, errorCode + ' should explain its cause in the ' + channel + ' row: ' + copy);
+    if (errorCode === 'model_not_listed') assert.match(copy, /部分平台.*仍可能.*可用/u);
   });
 }
 

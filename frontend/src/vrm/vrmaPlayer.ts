@@ -1,17 +1,55 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import type { VRM } from "@pixiv/three-vrm";
-import { createVRMAnimationClip, VRMAnimationLoaderPlugin, type VRMAnimation } from "@pixiv/three-vrm-animation";
+import type { VRM, VRMHumanBoneName } from "@pixiv/three-vrm";
+import { createVRMAnimationClip, VRMAnimationLoaderPlugin, VRMAnimation } from "@pixiv/three-vrm-animation";
 import { getMmdBones } from "./avatarRig.ts";
 
 const labels = {
-  LookAround: "东张西望", Thinking: "托腮思考", Relax: "放松舒展", Sleepy: "犯困发呆", Blush: "害羞",
+  LookAround: "环顾", Thinking: "安静思考", Relax: "放松舒展", Sleepy: "犯困发呆", Blush: "害羞",
 };
 type Habit = keyof typeof labels;
 type ClipName = "idle_loop" | Habit;
 const habits = Object.keys(labels) as Habit[];
 const wakeFade = 0.3;
 const loader = new GLTFLoader().register(parser => new VRMAnimationLoaderPlugin(parser));
+
+// Apply the same envelope in normalized humanoid space *before* the VRM 0/1
+// conversion or the PMX bind-axis conversion. Accessory and position tracks
+// are deliberately not targets of seated portrait animation.
+function portraitAnimation(source: VRMAnimation) {
+  const out = new VRMAnimation();
+  out.duration = source.duration;
+  out.restHipsPosition.copy(source.restHipsPosition);
+  const angle: Partial<Record<VRMHumanBoneName, number>> = {
+    spine: 2, chest: 3, upperChest: 2, neck: 4, head: 8,
+    leftShoulder: 2, rightShoulder: 2, leftUpperArm: 5.5, rightUpperArm: 5.5,
+    leftLowerArm: 7, rightLowerArm: 7, leftHand: 8, rightHand: 8,
+  };
+  const rest = new THREE.Quaternion(), sample = new THREE.Quaternion(), safe = new THREE.Quaternion();
+  for (const [joint, raw] of source.humanoidTracks.rotation) {
+    const finger = /^(?:left|right)(?:Thumb|Index|Middle|Ring|Little)/.test(joint);
+    const degrees = angle[joint] ?? (finger ? 20 : 0);
+    if (!degrees) continue;
+    const side = joint.startsWith("left") ? 1 : -1;
+    rest.identity();
+    if (joint.endsWith("UpperArm")) {
+      rest.setFromUnitVectors(new THREE.Vector3(side, 0, 0), new THREE.Vector3(side * .23, -1, .08).normalize());
+    } else if (joint.endsWith("LowerArm")) {
+      rest.setFromAxisAngle(new THREE.Vector3(0, 1, 0), -side * .18);
+    }
+    const limit = THREE.MathUtils.degToRad(degrees);
+    const track = raw.clone();
+    for (let i = 0; i < raw.values.length; i += 4) {
+      sample.fromArray(raw.values, i).normalize();
+      const distance = rest.angleTo(sample);
+      // Smooth saturation keeps a small visible change even near an authored extreme.
+      const mix = distance > 1e-7 ? limit * Math.tanh(.55 * distance / limit) / distance : .55;
+      safe.copy(rest).slerp(sample, mix).normalize().toArray(track.values, i);
+    }
+    out.humanoidTracks.rotation.set(joint, track);
+  }
+  return out;
+}
 
 export function createMmdAnimationClip(animation: VRMAnimation, mesh: THREE.SkinnedMesh): THREE.AnimationClip {
   const bones = getMmdBones(mesh);
@@ -44,7 +82,7 @@ export function createMmdAnimationClip(animation: VRMAnimation, mesh: THREE.Skin
   const tracks: THREE.QuaternionKeyframeTrack[] = [];
   const q = new THREE.Quaternion();
   // Portrait motion uses rotation tracks above the pelvis. Feet stay in their bind pose.
-  for (const [joint, source] of animation.humanoidTracks.rotation) {
+  for (const [joint, source] of portraitAnimation(animation).humanoidTracks.rotation) {
     const bone = bones[joint];
     if (!bone) continue;
     const parentBasis = basis(bone.parent), inverseBasis = basis(bone).clone().invert();
@@ -63,7 +101,7 @@ export async function loadVrmaClip(target: Target, url: string) {
   const gltf = await loader.loadAsync(url);
   const animation = gltf.userData.vrmAnimations?.[0];
   if (!animation) throw new Error("文件中没有 VRMA 动作");
-  return "humanoid" in target ? createVRMAnimationClip(animation, target) : createMmdAnimationClip(animation, target);
+  return "humanoid" in target ? createVRMAnimationClip(portraitAnimation(animation), target) : createMmdAnimationClip(animation, target);
 }
 
 export class VrmaPlayer {

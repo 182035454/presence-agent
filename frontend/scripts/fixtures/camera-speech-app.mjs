@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync } from 'node:fs';
 import { registerHooks } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { Children, act, createElement, isValidElement, useLayoutEffect } from 'react';
+import { Children, StrictMode, act, createElement, isValidElement, useEffect, useLayoutEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import ts from 'typescript';
 
@@ -85,10 +85,22 @@ function replaceGlobals(values) {
   };
 }
 
-export async function renderFlow(t, useFlow, { Recognizer, AudioContext, install } = {}) {
+export async function renderFlow(t, useFlow, options = {}) {
   const wallStart = 1_700_000_000_000;
   t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: wallStart });
   t.mock.method(performance, 'now', () => Date.now() - wallStart);
+  const page = await renderTab(t, useFlow, options);
+  t.after(page.dispose);
+  // Keep the first root mounted and its socket online. The second root has its
+  // own window and session store. Restore the first window before driving it again.
+  return { ...page, async withSibling(options, run) {
+    const sibling = await renderTab(t, useFlow, options);
+    try { return await run(sibling); } finally { await sibling.dispose(); }
+  } };
+}
+
+async function renderTab(t, useFlow, { Recognizer, AudioContext, install, strictMode = false,
+  WebSocket: Socket, sessionStorage, localStorage } = {}) {
   const frames = new Map();
   let nextFrame = 0;
   const requestAnimationFrame = callback => { frames.set(++nextFrame, callback); return nextFrame; };
@@ -107,6 +119,7 @@ export async function renderFlow(t, useFlow, { Recognizer, AudioContext, install
   }
   const browser = Object.assign(new EventTarget(), {
     location: { protocol: 'http:', host: 'fixture.invalid' }, HTMLIFrameElement: class {},
+    sessionStorage, localStorage, WebSocket: Socket ?? MemorySocket,
     SpeechRecognition: Recognizer, AudioContext, navigator: media, requestAnimationFrame, cancelAnimationFrame,
     setInterval, clearInterval, setTimeout, clearTimeout,
   });
@@ -116,30 +129,41 @@ export async function renderFlow(t, useFlow, { Recognizer, AudioContext, install
     nodeType: 1, tagName: 'DIV', ownerDocument: document, namespaceURI: 'http://www.w3.org/1999/xhtml',
   });
   const restore = replaceGlobals({
-    window: browser, document, navigator: media, localStorage: undefined,
+    window: browser, document, navigator: media, localStorage, sessionStorage,
     IS_REACT_ACT_ENVIRONMENT: true, requestAnimationFrame, cancelAnimationFrame,
-    WebSocket: MemorySocket, fetch: async () => ({ ok: false }),
+    WebSocket: browser.WebSocket, fetch: async () => ({ ok: false }),
     ...(AudioContext && { AudioContext }),
     Worker: class { postMessage() {} terminate() {} },
   });
   let current;
+  const effects = [];
   // A renderHook-style probe runs real React state, layout/passive effects and
   // cleanup. For App, the returned JSX supplies handlers without mounting WebGL.
   function Probe() {
     const value = useFlow();
     useLayoutEffect(() => { current = value; });
+    useEffect(() => {
+      effects.push('setup');
+      return () => { effects.push('cleanup'); };
+    }, []);
     return null;
   }
   let root;
-  t.after(async () => {
+  async function dispose() {
     try { if (root) await act(async () => root.unmount()); }
     finally { restore(); }
-  });
-  install?.();
-  root = createRoot(host);
-  await act(async () => root.render(createElement(Probe)));
+  }
+  try {
+    install?.();
+    root = createRoot(host);
+    const probe = createElement(Probe);
+    await act(async () => root.render(strictMode ? createElement(StrictMode, null, probe) : probe));
+  } catch (error) {
+    await dispose();
+    throw error;
+  }
   return {
-    current: () => current, video,
+    current: () => current, video, effects, dispose,
     open() { socket.readyState = MemorySocket.OPEN; socket.onopen(); },
     disconnect() { socket.close(); socket.onclose(); },
     receive(message) { socket.onmessage({ data: JSON.stringify(message) }); },
@@ -163,8 +187,7 @@ export async function renderFlow(t, useFlow, { Recognizer, AudioContext, install
   };
 }
 
-export async function mountApp(t, App, { mode = 'private', initialState = {}, ...options } = {}) {
-  const page = await renderFlow(t, App, options);
+function appView(page) {
   const find = (predicate, root = page.current()) => elements(root).find(predicate);
   const props = (predicate, description) => {
     const node = find(predicate);
@@ -172,12 +195,18 @@ export async function mountApp(t, App, { mode = 'private', initialState = {}, ..
     return node.props;
   };
   props(node => node.type === 'video', 'the camera preview').ref.current = page.video;
-  await act(async () => {
+  return { ...page, find, props, stage: () => props(node => node.type === VrmStage, 'the avatar stage') };
+}
+
+export async function mountApp(t, App, { mode = 'private', initialState = {}, ...options } = {}) {
+  const page = await renderFlow(t, App, options);
+  const app = appView(page);
+  if (initialState !== null) await act(async () => {
     page.open();
     page.receive({ type: 'mode.state', mode, mode_epoch: 1, turn_id: 0, is_controller: true,
       provider_mode: 'replay', recent_events: [], last_cut_ms: null, ...initialState });
   });
-  return { ...page, find, props, stage: () => props(node => node.type === VrmStage, 'the avatar stage') };
+  return { ...app, withSibling: (options, run) => page.withSibling(options, sibling => run(appView(sibling))) };
 }
 
 // Only the Web Audio output is fake. PcmPlayer still schedules each PCM buffer,

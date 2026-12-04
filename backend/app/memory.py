@@ -409,6 +409,14 @@ class DomainMemoryStore:
         return migrated
 
 
+    def budget_owner_names(self) -> tuple[str, ...]:
+        # A previous name can still prefix a claim in an old private summary.
+        rows = self._conn.execute("""
+            SELECT DISTINCT slot_key,content FROM memories WHERE source_type=? AND slot_key IN
+            ('pref:identity:name','pref:identity:nickname','pref:identity:roommate:name','pref:identity:roommate:nickname')
+        """, (PRIVATE,))
+        return tuple(sorted({name for slot, content in rows if (name := fact_value(slot, content))}, key=len, reverse=True))
+
     def _recall_rules(self) -> RecallRules:
         # total_changes sees writes on this connection, data_version sees other committed writers.
         revision = (self._conn.total_changes, self._conn.execute("PRAGMA data_version").fetchone()[0])
@@ -453,7 +461,7 @@ class DomainMemoryStore:
         for slot, content in active.items():
             if slot == "pref:budget" or slot.startswith("pref:budget:"):
                 retired_amounts.difference_update(amount for amount, _ in budget_values(content))
-        rules = RecallRules(active, inactive, withdrawn - supported, retired_amounts)
+        rules = RecallRules(active, inactive, withdrawn - supported, retired_amounts, self.budget_owner_names())
         if not self._conn.in_transaction:
             self._rules_revision, self._rules = revision, rules
         return rules
@@ -478,7 +486,7 @@ class DomainMemoryStore:
             return []
 
         fetch_limit = max(limit * 4, 20)
-        slots = sorted(topic_query_slots(query))
+        slots = sorted(topic_query_slots(query, self.budget_owner_names()))
         scope = ""
         params: list = [fts_query]
         if slots:

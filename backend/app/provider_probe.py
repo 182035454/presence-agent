@@ -8,6 +8,7 @@ from ipaddress import ip_address
 import json
 import os
 import re
+import unicodedata
 from time import monotonic
 from urllib.parse import urlsplit
 
@@ -97,7 +98,10 @@ def _advertises_stt(health):
 
 async def probe_providers(cfg: Settings, *, exchange=None) -> dict:
     send = _exchange if exchange is None else exchange
-    secrets = tuple(key.strip().casefold() for key in (
+    def folded(value: str) -> str:
+        return unicodedata.normalize("NFKC", value).casefold()
+
+    secrets = tuple(folded(key.strip()) for key in (
         cfg.chat_api_key, cfg.vision_api_key, cfg.tts_api_key, cfg.stt_api_key, cfg.dashscope_api_key, cfg.admin_reset_token
     ) if key and key.strip())
     deadline = monotonic() + _TIMEOUT
@@ -132,8 +136,12 @@ async def probe_providers(cfg: Settings, *, exchange=None) -> dict:
             return False
 
     def safe_id(value):
-        if (not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,191}", value)
-                or value.casefold().startswith(("sk-", "bearer")) or any(k in value.casefold() for k in secrets)):
+        if not isinstance(value, str) or not 0 < len(value) <= 192:
+            return None
+        normalized = folded(value)
+        if (not value[0].isalnum() or not all(c.isalnum() or c in "._:/-" for c in value)
+                or not all(c.isalnum() or c in "._:/-" for c in normalized)
+                or normalized.startswith(("sk-", "bearer")) or any(k in normalized for k in secrets)):
             return None
         return value
 

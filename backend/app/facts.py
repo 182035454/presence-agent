@@ -76,7 +76,23 @@ def _topic_key(label: str) -> str:
     return label
 
 
-def _budget_slot(topic: str | None) -> str:
+_KNOWN_BUDGET_SUFFIX = re.compile(rf"(?:{_KNOWN_TOPICS})$")
+
+
+def _budget_slot(topic: str | None, owner_names: tuple[str, ...] = ()) -> str:
+    if topic and topic[0] not in "「“《":
+        # Summaries often concatenate the speaker's name and a budget without a space.
+        for name in owner_names:
+            if topic.startswith(name):
+                topic = topic[len(name):].removeprefix("的")
+                break
+        suffix = _KNOWN_BUDGET_SUFFIX.search(topic)
+        if suffix:
+            address = topic[:suffix.start()].removesuffix("的")
+            # A familiar address can use just a surname. Do not classify
+            # ordinary compounds such as 小型礼物 as people merely by length.
+            if len(address) == 2 and address[0] in "小老阿" and any(n.startswith(address[1]) for n in owner_names):
+                topic = suffix[0]
     return f"pref:budget:{_topic_key(topic)}" if topic else "pref:budget"
 
 
@@ -97,12 +113,12 @@ def _identity_slot(owner: str | None, field: str) -> str:
     return f"pref:identity:{'roommate:' if owner in ('室友', '舍友') else ''}{key}"
 
 
-def topic_query_slots(text: str) -> set[str]:
+def topic_query_slots(text: str, owner_names: tuple[str, ...] = ()) -> set[str]:
     """A directly qualified query can select more than one topic in the same question."""
     slots = set()
     for m in _TOPIC_QUERY_RE.finditer(text):
         if m["kind"] in ("预算", "价位"):
-            slots.add(_budget_slot(m["topic"]))
+            slots.add(_budget_slot(m["topic"], owner_names))
         else:
             slot = _topic_pref_slot(m["topic"], "室友" if re.search(r"室友|舍友", m[0]) else None)
             slots.add(slot)
@@ -136,7 +152,8 @@ _CORRECTION_RE = re.compile(r"(改[成到为]|换[成到为]|不再|其实不|�
 _ROOMMATE_PREF_RE = re.compile(r"(室友|舍友).{0,12}(喜欢|讨厌|爱吃|爱喝|爱|不喜欢|不再喜欢|偏爱|想要)")
 _PRONOUN_PREF_RE = re.compile(r"^(她|他|对方).{0,8}(喜欢|讨厌|爱吃|爱喝|爱|不喜欢|不再喜欢|偏爱|想要)")
 _USER_PREF_RE = re.compile(r"(我|自己).{0,8}(喜欢|爱喝|爱吃|讨厌|不喜欢|不再喜欢|偏爱)")
-_PREF_MOD = r"(?:也|还|都|特别|非常|挺|蛮|比较|最|更|很|平时|最近|一直|现在|目前|其实|已经|以前)*"
+_PREF_MOD = (r"(?:也|还|都|特别|非常|挺|蛮|比较|最|更|很|平时|最近|一直|现在|目前|其实|已经|以前|"
+             r"突然|忽然|有点|有些|开始|变得|真的?|实在|太|超级|超|好像|反而|确实)*")
 _PREF_NEG = r"(?:不再|早就?不|不)(?:怎么|太|再)?"
 _ITEM_PREF_RE = re.compile(
     rf"(?:(?P<owner>{_OWNER}|她|他|对方)\s*{_PREF_MOD}|^(?:已经)?(?=不再))"
@@ -210,7 +227,7 @@ def _clean_allergen_items(raw_segment: str) -> list[str]:
     return items
 
 
-def extract_private_forget_ops(text: str) -> list[tuple] | None:
+def extract_private_forget_ops(text: str, owner_names: tuple[str, ...] = ()) -> list[tuple] | None:
     """None means ordinary input. Even an unresolved explicit request must not be learned."""
     clean = text.strip(_PUNCT)
     # A command may follow a greeting or occupy one clause of a longer utterance.
@@ -228,11 +245,11 @@ def extract_private_forget_ops(text: str) -> list[tuple] | None:
         match = _FORGET_REQUEST_RE.fullmatch(clause)
         if match:
             requested = True
-            ops.extend(_forget_target_ops(match))
+            ops.extend(_forget_target_ops(match, owner_names))
     return ops if requested else None
 
 
-def _forget_target_ops(match: re.Match) -> list[tuple]:
+def _forget_target_ops(match: re.Match, owner_names: tuple[str, ...]) -> list[tuple]:
     target = (match["object"] or match["target"]).strip(_PUNCT)
     target = re.sub(r"^(?:关于|有关|之前说的|我(?:刚才|之前)说的|那条关于)", "", target)
     target = _FORGET_TAIL_RE.sub("", target).strip(_PUNCT)
@@ -248,10 +265,10 @@ def _forget_target_ops(match: re.Match) -> list[tuple]:
         return [("supersede", _identity_slot(field["owner"], field["field"]), ())]
     budget = _BUDGET_SPAN_RE.fullmatch(target.removeprefix("我的"))
     if budget:
-        return [("forget_value", _budget_slot(budget["topic"]), budget[0])]
+        return [("forget_value", _budget_slot(budget["topic"], owner_names), budget[0])]
     budget_field = re.fullmatch(rf"(?:我的?)?(?:(?P<topic>{_TOPIC}){_TOPIC_LINK})?{_BUDGET}", target)
     if budget_field:
-        return [("supersede", _budget_slot(budget_field["topic"]), ())]
+        return [("supersede", _budget_slot(budget_field["topic"], owner_names), ())]
     pref = _TOPIC_PREF_RE.fullmatch(target) or re.fullmatch(_TOPIC_PREF_HEAD, target)
     if pref:
         slot = _topic_pref_slot(pref["topic"], pref["after"] or pref["owner"])
@@ -279,26 +296,33 @@ def _qualifies_next_field(left: str, right: str) -> bool:
     return bool(heading and (re.fullmatch(_KNOWN_TOPICS, heading[1]) or left != heading[1]))
 
 
+_PROHIBITION_CLAUSE_RE = re.compile(r"^(?:以后|今后|之后|以后请|请)?(?:不要|别)(?:再)?(?:提|说|讲|聊)")
+
+
 def _private_clauses(text: str) -> list[str]:
     clauses: list[str] = []
-    for piece in _CLAUSE_SPLIT_RE.split(text):
-        clause = _CLAUSE_TRIM_RE.sub("", piece)
-        if clause:
-            if clauses and _qualifies_next_field(clauses[-1], clause):
-                clause = clauses.pop() + clause
-            clauses.append(clause)
+    for segment in re.split(r"[，,。！!？?；;\n]+", text):
+        cleaned_seg = _CLAUSE_TRIM_RE.sub("", segment)
+        if not cleaned_seg or _PROHIBITION_CLAUSE_RE.search(cleaned_seg):
+            continue
+        for piece in _CLAUSE_SPLIT_RE.split(cleaned_seg):
+            clause = _CLAUSE_TRIM_RE.sub("", piece)
+            if clause:
+                if clauses and _qualifies_next_field(clauses[-1], clause):
+                    clause = clauses.pop() + clause
+                clauses.append(clause)
     return clauses
 
 
 def extract_private_fact_ops(
-    text: str, event_id: str, *, preserve_unmatched: bool = False
+    text: str, event_id: str, *, preserve_unmatched: bool = False, owner_names: tuple[str, ...] = ()
 ) -> tuple[list[tuple], bool]:
     """Pure clause-level extractor shared by live private turns and transactional legacy DB migration."""
     clean = text.strip()
     if not clean:
         return [], False
 
-    forget = extract_private_forget_ops(clean)
+    forget = extract_private_forget_ops(clean, owner_names)
     if forget is not None:
         return forget, True
     clauses = _private_clauses(clean)
@@ -310,7 +334,7 @@ def extract_private_fact_ops(
     has_structured = False
 
     for idx, clause in enumerate(clauses):
-        if is_question_text(clause):
+        if is_question_text(clause) or _PROHIBITION_CLAUSE_RE.search(clause):
             continue
 
         # Separate an explicit budget span before extracting names or gift text.
@@ -322,7 +346,7 @@ def extract_private_fact_ops(
                         "add",
                         f"pref:budget:{event_id}:{idx}:{n}",
                         match.group().strip(),
-                        _budget_slot(match["topic"]),
+                        _budget_slot(match["topic"], owner_names),
                         ("预算", "价位"),
                     )
                 )
@@ -463,6 +487,7 @@ class RecallRules:
     inactive: set[str]
     withdrawn_text: set[str]
     unsupported_amounts: set[str]
+    owner_names: tuple[str, ...] = ()
 
     def obsolete(self, slot: str, value: str) -> bool:
         if slot == "pref:budget" and any(a in self.unsupported_amounts for a, _ in budget_values(value)):
@@ -540,7 +565,15 @@ def _recall_clause(clause: str, rules: RecallRules) -> str:
     pos = 0
     spans = []
     for m in _BUDGET_SPAN_RE.finditer(clause):
-        spans.append((m, _budget_slot(m["topic"]), m[0]))
+        topic = m["topic"]
+        slot = _budget_slot(topic, rules.owner_names)
+        if topic and topic[0] not in "「“《" and slot not in rules.active and slot not in rules.inactive:
+            # A summarizer can also use an unfamiliar name. Prefer an explicitly
+            # recorded compound topic; otherwise check the known trailing topic.
+            suffix = _KNOWN_BUDGET_SUFFIX.search(topic)
+            if suffix:
+                slot = _budget_slot(suffix[0])
+        spans.append((m, slot, m[0]))
     for m in _TOPIC_PREF_RE.finditer(clause):
         spans.append((m, _topic_pref_slot(m["topic"], m["after"] or m["owner"]), m["value"]))
     for m in _RECALL_IDENTITY_RE.finditer(clause):

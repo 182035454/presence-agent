@@ -31,7 +31,10 @@ SUMMARY_SYSTEM_PROMPT = (
 
 DEFAULT_MAX_INPUT_UNITS = 2400
 OBSERVATION_TTL_SECONDS = 15.0
-UNCERTAIN_VISION = re.compile(r"不确定|看不(?:太)?清|没(?:有)?看清|无法(?:辨认|识别)|太模糊|未收到画面")
+UNCERTAIN_VISION = re.compile(
+    r"不确定|看不(?:太)?清|没(?:有)?看清|(?:无法|难以)(?:准确|清楚)?(?:辨认|识别|判断)|"
+    r"清晰度不足|(?:太|过于|非常)模糊|(?:画面|图像|图片)(?:过暗|太暗|全黑|纯黑|空白)|未收到画面"
+)
 
 SAFE_EVENT_FIELDS = frozenset(
     {
@@ -423,9 +426,10 @@ class PresenceSession:
         next_id = self.turn_id + 1
         forget_reply = None
         if self.mode == "private":
-            forget = extract_private_forget_ops(text)
+            owner_names = self.private_memory.budget_owner_names()
+            forget = extract_private_forget_ops(text, owner_names)
             if forget is None:
-                ops, _ = extract_private_fact_ops(text, event_id)
+                ops, _ = extract_private_fact_ops(text, event_id, owner_names=owner_names)
             else:
                 ops = forget
                 text = "用户请求管理已保存的记忆。"

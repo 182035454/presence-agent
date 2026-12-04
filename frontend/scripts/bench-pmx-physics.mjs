@@ -7,7 +7,7 @@ import { mock } from "node:test";
 import { fileURLToPath } from "node:url";
 import * as THREE from "three";
 import { loadAvatar, relaxArms } from "../src/vrm/avatarRig.ts";
-import { hasLocalLiliPmx, loadLili, loadBundledPlayer, nativeCounts, serveAmmo, stubVrmTextures } from "./pmx-node-fixture.mjs";
+import { hasLocalPmx, loadLocalPmx, loadBundledPlayer, nativeCounts, serveAmmo, stubVrmTextures } from "./pmx-node-fixture.mjs";
 
 const DT = 1 / 60, WARM = 60, SAMPLES = 240, LIMIT_MS = 4;
 const profiles = ["full", "portrait", "off"];
@@ -24,11 +24,11 @@ async function trial(profile) {
       const file = await readFile(new URL("../public/avatar.vrm", import.meta.url));
       const url = URL.createObjectURL(new Blob([file]));
       t.after(() => URL.revokeObjectURL(url));
-      rig = await loadAvatar({ format: "vrm", name: "Seed-san", url }, new THREE.Object3D());
+      rig = await loadAvatar({ format: "vrm", name: "默认 VRM", url }, new THREE.Object3D());
       assert.ok(rig.vrm && !rig.physicsStats);
     } else {
       requests = await serveAmmo(t);
-      rig = await loadLili(t, profile);
+      rig = await loadLocalPmx(t, profile);
     }
     t.after(() => rig.dispose());
     relaxArms(rig);
@@ -69,7 +69,7 @@ if (process.argv[2] === "--sample") {
   assert.ok([...profiles, "vrm"].includes(profile));
   console.log(JSON.stringify(await trial(profile)));
 } else {
-  if (!hasLocalLiliPmx) throw Error("本地 public/mmd/model.pmx 缺失，无法运行真实 PMX 基准");
+  if (!hasLocalPmx) throw Error("本地 public/mmd/model.pmx 缺失，无法运行真实 PMX 基准");
   if (process.argv.includes("--vrm")) profiles.push("vrm");
   const rows = [];
   for (let round = 1; round <= 3; round++) {

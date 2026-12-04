@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from contextlib import contextmanager
 from contextvars import ContextVar
 from io import BytesIO
 import json
@@ -24,6 +25,7 @@ _MAX_RESULT_BYTES = 64 * 1024
 _UPSTREAM_SECONDS = 45.0
 _NO_STORE = {"Cache-Control": "no-store"}
 _PCM_FORMAT = struct.pack("<HHIIHH", 1, 1, 16000, 32000, 2, 16)
+_ZEROS = bytes(8192)
 _private_upload = ContextVar("private_stt_upload", default=False)
 
 
@@ -38,6 +40,48 @@ for _logger_name in ("httpx", "httpcore.connection", "httpcore.http11"):
 
 def _reject(status: int, code: str) -> JSONResponse:
     return JSONResponse({"detail": code}, status_code=status, headers=_NO_STORE)
+
+
+def _wipe(view: memoryview) -> None:
+    for offset in range(0, len(view), len(_ZEROS)):
+        size = min(len(view) - offset, len(_ZEROS))
+        view[offset:offset + size] = _ZEROS[:size]
+
+
+@contextmanager
+def _wipe_on_close(audio: BytesIO):
+    try:
+        yield
+    finally:
+        with audio.getbuffer() as view:
+            _wipe(view)
+
+
+def _has_voice_energy(audio: BytesIO) -> bool:
+    # Inspect 20 ms windows. A quiet word surrounded by a long pause must keep
+    # its own RMS. PCM16 values here are ADC counts, not normalized floats.
+    with audio.getbuffer() as wav:
+        for offset in range(44, len(wav), 640):
+            block = wav[offset:offset + 640]
+            if not any(block):
+                continue
+            energy = total = 0
+            low, high = 32767, -32768
+            for (sample,) in struct.iter_unpack("<h", block):
+                if sample < low:
+                    low = sample
+                if sample > high:
+                    high = sample
+                total += sample
+                energy += sample * sample
+            count = len(block) // 2
+            # Remove microphone DC offset. Work in squared counts to avoid
+            # losing very quiet speech or averaging it with the surrounding pause.
+            ac = count * energy - total**2
+            peak = max(abs(count * low - total), abs(count * high - total))
+            if ac >= (count * 25)**2 and (peak >= count * 120 or ac >= (count * 40)**2):
+                return True
+    return False
 
 
 def _canonical_wav(raw: bytearray) -> BytesIO | None:
@@ -151,13 +195,17 @@ async def handle_local_stt(
         except ClientDisconnect:
             return _reject(409, "private_scope_changed")
         finally:
+            with memoryview(raw) as view:
+                _wipe(view)
             raw.clear()
         if audio is None:
             return _reject(400, "invalid_wav")
-        with audio:
+        with audio, _wipe_on_close(audio):
             if await request.is_disconnected() or not authorize(token, epoch):
                 return _reject(409, "private_scope_changed")
             body_received = True
+            if not _has_voice_energy(audio):
+                return JSONResponse({"text": "", "mode_epoch": epoch}, headers=_NO_STORE)
             mark = _private_upload.set(True)
             try:
                 text = await asyncio.wait_for(_transcribe(base, cfg, audio), _UPSTREAM_SECONDS)

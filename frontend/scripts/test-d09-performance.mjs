@@ -9,7 +9,7 @@ import { TurnPerformance, normalizePhraseEmotion } from "../src/audio/turnPerfor
 import { mouthWeights, PMX_MOUTH, VRM_MOUTH } from "../src/audio/lipSyncEngine.ts";
 import * as avatar from "../src/vrm/avatarRig.ts";
 import { MicroActing } from "../src/vrm/microActing.ts";
-import { hasLocalLiliPmx, loadBundledPlayer, loadLili, stubVrmTextures } from "./pmx-node-fixture.mjs";
+import { hasLocalPmx, loadBundledPlayer, loadLocalPmx, stubVrmTextures } from "./pmx-node-fixture.mjs";
 import { IdleBehavior } from "../src/vrm/idleBehavior.ts";
 
 const scope = { mode_epoch: 1, turn_id: 4 };
@@ -114,7 +114,7 @@ test("reconnecting with a new player can speak in the same server epoch after re
   assert.ok(result.upperBody.chestPitch > .04, "reconnected actor must also accept the new beat");
 });
 
-async function loadSeed(t, editExpressions) {
+async function loadDefaultVrm(t, editExpressions) {
   stubVrmTextures(t);
   let bytes = await readFile(new URL("../public/avatar.vrm", import.meta.url));
   if (editExpressions) {
@@ -131,7 +131,7 @@ async function loadSeed(t, editExpressions) {
   }
   const url = URL.createObjectURL(new Blob([bytes]));
   t.after(() => URL.revokeObjectURL(url));
-  return avatar.loadAvatar({ format: "vrm", name: "Seed-san", url }, new THREE.Object3D());
+  return avatar.loadAvatar({ format: "vrm", name: "默认 VRM", url }, new THREE.Object3D());
 }
 
 function faceMesh(rig) {
@@ -182,8 +182,8 @@ function assertFacialGeometry(rig, format, faceNames, t) {
 
 for (const format of ["vrm", "pmx"]) {
   test(`${format} original mesh keeps five vowels and blink independent of every sentence emotion`,
-    { skip: format === "pmx" && !hasLocalLiliPmx }, async t => {
-      const rig = format === "pmx" ? await loadLili(t, "off") : await loadSeed(t);
+    { skip: format === "pmx" && !hasLocalPmx }, async t => {
+      const rig = format === "pmx" ? await loadLocalPmx(t, "off") : await loadDefaultVrm(t);
       t.after(() => rig.dispose());
       const mesh = faceMesh(rig), p = playback(t, format);
       const vowels = rig.vrm ? vrmVowels : PMX_MOUTH;
@@ -229,8 +229,8 @@ for (const format of ["vrm", "pmx"]) {
     });
 }
 
-test("Seed-san's authored binary blink override cannot suppress a blink at high expression weight", async t => {
-  const rig = await loadSeed(t);
+test("The default VRM's authored binary blink override cannot suppress a blink at high expression weight", async t => {
+  const rig = await loadDefaultVrm(t);
   t.after(() => rig.dispose());
   rig.express(0.5, 0.76, 0.88);
   rig.update(0);
@@ -242,7 +242,7 @@ test("Seed-san's authored binary blink override cannot suppress a blink at high 
 });
 
 test("coincident VRM primitive/index binds and block/blend overrides leave protected outputs exact", async t => {
-  const rig = await loadSeed(t, preset => {
+  const rig = await loadDefaultVrm(t, preset => {
     for (const [name, override] of [["happy", "block"], ["relaxed", "blend"]]) {
       preset[name].overrideMouth = preset[name].overrideBlink = override;
       preset[name].morphTargetBinds.push(...preset.aa.morphTargetBinds, ...preset.blinkLeft.morphTargetBinds);
@@ -262,7 +262,7 @@ test("coincident VRM primitive/index binds and block/blend overrides leave prote
   }
 });
 
-test("PMX aliases sharing a physical slot combine once and cannot take eyelids or a vowel", { skip: !hasLocalLiliPmx }, async t => {
+test("PMX aliases sharing a physical slot combine once and cannot take eyelids or a vowel", { skip: !hasLocalPmx }, async t => {
   const original = THREE.Mesh.prototype.updateMorphTargets;
   t.mock.method(THREE.Mesh.prototype, "updateMorphTargets", function () {
     original.call(this);
@@ -272,7 +272,7 @@ test("PMX aliases sharing a physical slot combine once and cannot take eyelids o
     dict["照れ"] = dict["あ"];
     dict["照れ2"] = dict["まばたき"];
   });
-  const rig = await loadLili(t, "off");
+  const rig = await loadLocalPmx(t, "off");
   t.after(() => rig.dispose());
   for (const smile of [.21, 0, .32]) {
     rig.express(.63, .76, 0, { ...neutral, happy: smile, relaxed: .24, blush: .8 });
@@ -362,8 +362,8 @@ function skinProbes(rig) {
 
 for (const format of ["vrm", "pmx"]) {
   test(`VrmStage draws the ${format} sentence face, visible torso beat and 140 ms withdrawal`,
-    { skip: format === "pmx" && !hasLocalLiliPmx }, async t => {
-      const rig = format === "pmx" ? await loadLili(t, "off") : await loadSeed(t);
+    { skip: format === "pmx" && !hasLocalPmx }, async t => {
+      const rig = format === "pmx" ? await loadLocalPmx(t, "off") : await loadDefaultVrm(t);
       const p = playback(t, format), mesh = faceMesh(rig);
       const faceName = rig.vrm ? "face_happy" : "にこり";
       const headShoulderChest = ["head", "rightShoulder", "chest"];

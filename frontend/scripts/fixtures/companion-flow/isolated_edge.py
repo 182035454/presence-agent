@@ -47,7 +47,7 @@ def api(dll, name, result_type, *args):
     return checked
 
 
-def launch(port, scratch, window_size):
+def launch(port, scratch, window_size, *, software_webgl=False):
     user = c.WinDLL("user32", use_last_error=True)
     kernel = c.WinDLL("kernel32", use_last_error=True)
     station_name = "PresenceFlow_" + uuid4().hex
@@ -85,7 +85,9 @@ def launch(port, scratch, window_size):
     authority = f"127.0.0.1:{port}"
     args = [
         str(edge), "--headless=new", f"--window-size={window_size}", "--force-device-scale-factor=1",
-        "--disable-webgl", "--disable-gpu", "--mute-audio", "--no-first-run", "--no-default-browser-check",
+        *(["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--enable-webgl"]
+          if software_webgl else ["--disable-webgl", "--disable-gpu"]),
+        "--mute-audio", "--no-first-run", "--no-default-browser-check",
         "--disable-sync", "--disable-background-networking", "--disable-component-update",
         "--disable-quic", "--disable-breakpad", "--disable-crash-reporter", "--do-not-de-elevate",
         f"--user-data-dir={scratch / 'profile'}", f"--proxy-server=http://{authority}",
@@ -124,4 +126,6 @@ def launch(port, scratch, window_size):
 
 
 if __name__ == "__main__":
-    launch(int(sys.argv[1]), Path(sys.argv[2]).resolve(strict=True), sys.argv[3])
+    if len(sys.argv) not in (4, 5) or (len(sys.argv) == 5 and sys.argv[4] != "--software-webgl"):
+        raise SystemExit("Usage: isolated_edge.py PORT SCRATCH WIDTH,HEIGHT [--software-webgl]")
+    launch(int(sys.argv[1]), Path(sys.argv[2]).resolve(strict=True), sys.argv[3], software_webgl=len(sys.argv) == 5)

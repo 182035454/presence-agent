@@ -3,6 +3,7 @@ import type { SkinnedMesh } from "three";
 import { MMDPhysics } from "three/examples/jsm/animation/MMDPhysics.js";
 
 import { selectPortraitBodies, type BodyPlan, type MmdPhysicsProfile, type PhysicsStats } from "./pmxPhysicsProfile.ts";
+import { getMmdBones } from "./avatarRig.ts";
 
 interface PhysicsHandle {
   readonly stats: PhysicsStats;
@@ -91,6 +92,7 @@ async function loadAmmo(host: AmmoWindow) {
 class PortraitPhysics extends MMDPhysics {
   private writers: Array<() => void> = [];
   private anchorWriters: Array<() => void> = [];
+  recoverDrapes?: () => void;
 
   prepareWriteback(ammo: AmmoModule, owned: Set<object>) {
     const nativeQ = new ammo.btQuaternion(0, 0, 0, 1);
@@ -164,8 +166,112 @@ class PortraitPhysics extends MMDPhysics {
   }
 
   _updateBones() {
+    this.recoverDrapes?.();
     for (const update of this.writers) update();
   }
+}
+
+/** Keep a head-attached strand that was authored over the shoulder on the
+ * front of the torso. Classify by bind geometry, independent of bone names.
+ * Apply the correction to Bullet before its single bone writeback. */
+function frontDrapeRecovery(mesh: SkinnedMesh, physics: PortraitPhysics, ammo: AmmoModule, owned: Set<object>) {
+  const rig = getMmdBones(mesh);
+  const chest = rig.chest ?? rig.upperChest ?? rig.spine, head = rig.head;
+  const shoulder = rig.leftUpperArm ?? rig.rightUpperArm;
+  if (!chest || !head || !shoulder) return;
+  const { bones, boneInverses } = mesh.skeleton;
+  const inverse = (bone: THREE.Bone) => boneInverses[bones.indexOf(bone)];
+  const chestInverse = inverse(chest);
+  const headInverse = inverse(head);
+  const toChest = (i: number) => new THREE.Matrix4().multiplyMatrices(chestInverse, boneInverses[i].clone().invert());
+  const toHead = (i: number) => new THREE.Matrix4().multiplyMatrices(headInverse, boneInverses[i].clone().invert());
+  const restShoulder = new THREE.Vector3().setFromMatrixPosition(toChest(bones.indexOf(shoulder)));
+  const restHead = new THREE.Vector3().setFromMatrixPosition(toChest(bones.indexOf(head)));
+  const length = restShoulder.distanceTo(restHead);
+  if (length < 1e-6) return;
+  type Link = {
+    body: AmmoBody; state: ReturnType<AmmoBody["getMotionState"]>; origin: AmmoVec3;
+    basis: ReturnType<AmmoTransform["getBasis"]>; point: THREE.Vector3; orientation: THREE.Quaternion; depth: number;
+  };
+  const links: Link[] = [];
+  const bangLinks: Link[] = [];
+  for (const item of physics.bodies) {
+    const p = item.params as BodyPlan["rigidBodies"][number];
+    if (p.type !== 1 || p.boneIndex < 0) continue;
+    let ancestor: THREE.Object3D | null = bones[p.boneIndex];
+    while (ancestor && ancestor !== head) ancestor = ancestor.parent;
+    if (!ancestor) continue;
+    const relative = toChest(p.boneIndex);
+    const point = new THREE.Vector3(...p.position).applyMatrix4(relative);
+    const depth = point.z - restShoulder.z;
+    const body = item.body as AmmoBody, tr = body.getCenterOfMassTransform();
+    if (depth >= .06 * length && point.y <= restShoulder.y + .45 * length) {
+      const orientation = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().extractRotation(relative))
+        .multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(...p.rotation)));
+      links.push({ body, state: body.getMotionState(), origin: tr.getOrigin(), basis: tr.getBasis(), point, orientation, depth });
+    } else if (point.y > restShoulder.y + .45 * length) {
+      const headRel = toHead(p.boneIndex);
+      const headPoint = new THREE.Vector3(...p.position).applyMatrix4(headRel);
+      // Front forehead/face bangs sit in front of the head bone; prevent sinking into the skull on rapid shakes.
+      if (headPoint.z >= .20 * length) {
+        const headOrientation = new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().extractRotation(headRel))
+          .multiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(...p.rotation)));
+        bangLinks.push({
+          body, state: body.getMotionState(), origin: tr.getOrigin(), basis: tr.getBasis(),
+          point: headPoint, orientation: headOrientation, depth: headPoint.z,
+        });
+      }
+    }
+  }
+  if (!links.length && !bangLinks.length) return;
+  const form = new ammo.btTransform(), q = new ammo.btQuaternion(0, 0, 0, 1), zero = new ammo.btVector3(0, 0, 0);
+  owned.add(form); owned.add(q); owned.add(zero);
+  form.setIdentity();
+  const output = form.getOrigin(), world = new THREE.Vector3(), local = new THREE.Vector3(), target = new THREE.Vector3();
+  const chestWorldInverse = new THREE.Matrix4(), headWorldInverse = new THREE.Matrix4();
+  const rotation = new THREE.Quaternion(), chestQ = new THREE.Quaternion(), headQ = new THREE.Quaternion();
+  const currentQ = new THREE.Quaternion(), rotationMatrix = new THREE.Matrix4();
+  const blend = 1 - Math.exp(-7 * settings.portrait.unitStep);
+  const bangBlend = 1 - Math.exp(-12 * settings.portrait.unitStep);
+  const bangSettle = 1 - Math.exp(-3.2 * settings.portrait.unitStep);
+  return () => {
+    if (links.length) {
+      chestWorldInverse.copy(chest.matrixWorld).invert();
+      chestQ.setFromRotationMatrix(rotationMatrix.extractRotation(chest.matrixWorld));
+      for (const { body, state, origin, basis, point, orientation, depth } of links) {
+        world.set(origin.x(), origin.y(), origin.z());
+        const z = local.copy(world).applyMatrix4(chestWorldInverse).z - restShoulder.z;
+        if (z >= depth * .45) continue; // normal sway and all rear chains remain unconstrained
+        world.lerp(target.copy(point).applyMatrix4(chest.matrixWorld), blend);
+        basis.getRotation(q);
+        currentQ.set(q.x(), q.y(), q.z(), q.w()).normalize().slerp(rotation.copy(chestQ).multiply(orientation), blend);
+        output.setValue(world.x, world.y, world.z);
+        q.setValue(currentQ.x, currentQ.y, currentQ.z, currentQ.w); form.setRotation(q);
+        body.setCenterOfMassTransform(form); state.setWorldTransform(form);
+        body.setLinearVelocity(zero); body.setAngularVelocity(zero);
+      }
+    }
+    if (bangLinks.length) {
+      headWorldInverse.copy(head.matrixWorld).invert();
+      headQ.setFromRotationMatrix(rotationMatrix.extractRotation(head.matrixWorld));
+      const margin = .03 * length;
+      const settleTol = .015 * length;
+      for (const { body, state, origin, basis, point, orientation, depth } of bangLinks) {
+        world.set(origin.x(), origin.y(), origin.z());
+        local.copy(world).applyMatrix4(headWorldInverse);
+        const sunk = local.z < depth - margin;
+        if (!sunk && local.distanceTo(point) <= settleTol) continue;
+        const k = sunk ? bangBlend : bangSettle;
+        world.lerp(target.copy(point).applyMatrix4(head.matrixWorld), k);
+        basis.getRotation(q);
+        currentQ.set(q.x(), q.y(), q.z(), q.w()).normalize().slerp(rotation.copy(headQ).multiply(orientation), k);
+        output.setValue(world.x, world.y, world.z);
+        q.setValue(currentQ.x, currentQ.y, currentQ.z, currentQ.w); form.setRotation(q);
+        body.setCenterOfMassTransform(form); state.setWorldTransform(form);
+        body.setLinearVelocity(zero); body.setAngularVelocity(zero);
+      }
+    }
+  };
 }
 
 function createPhysics(mesh: SkinnedMesh, host: AmmoWindow, ammo: AmmoModule, plan: BodyPlan,
@@ -214,6 +320,7 @@ function createPhysics(mesh: SkinnedMesh, host: AmmoWindow, ammo: AmmoModule, pl
       .world?.getSolverInfo?.()?.set_m_numIterations?.(iterations);
     const portrait = physics instanceof PortraitPhysics ? physics : undefined;
     portrait?.prepareWriteback(ammo, owned);
+    if (portrait) portrait.recoverDrapes = frontDrapeRecovery(mesh, portrait, ammo, owned);
     // Bullet owns these velocity vectors for the body's lifetime.
     const velocities = physics.bodies.filter(item => (item.params as { type: number }).type > 0).map(item => {
       const body = item.body as AmmoBody;

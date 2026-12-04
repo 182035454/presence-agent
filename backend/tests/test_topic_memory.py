@@ -504,3 +504,130 @@ def test_gift_plan_and_budget_forget_independently(tmp_path, command, forget_pla
         keep_history=(kept, preference), keep_summary=(kept, preference),
         scoped_queries=(("生日礼物预算多少？", (budget,) if forget_plan else ()),),
     )
+
+
+@pytest.mark.parametrize(("topic", "withdraw"), [
+    pytest.param("租房", "我的租房", id="reported-rent-summary"),
+    pytest.param("生日礼物", "生日礼物", id="known-topic"),
+    pytest.param("咖啡机", "咖啡机", id="custom-topic"),
+    pytest.param("咖啡机", "林晚咖啡机", id="known-name-in-withdrawal"),
+])
+def test_round1_bug03_withdrawn_named_budget_stays_out_after_restart(tmp_path, topic, withdraw):
+    question = "我们还记得哪些开销？"
+    # A genuine compound topic ends in 咖啡机 and even has the same amount.
+    # Neither the suffix nor the amount alone identifies the withdrawn claim.
+    retained = ("旅行咖啡机预算617元", "手冲器具预算823元")
+    named = (f"林晚{topic}预算617元", f"林晚的{topic}预算617元")
+    cached = "。".join((*named, *retained, "周日核对清单")) + "。"
+
+    def readback(s):
+        store = s.private_memory
+        prompt = "\n".join(m["content"] for m in s.build_chat_messages(question))
+        return {
+            "facts": active(store),
+            "target_hits": [h.content for h in store.search(f"{topic}预算多少？")],
+            "compound_hits": [h.content for h in store.search("旅行咖啡机预算多少？")],
+            "summary": store.private_recall_text(store.latest_summary()[0]),
+            "prompt": prompt,
+        }
+
+    with opened(tmp_path) as s:
+        for text in ("我叫林晚", f"{topic}预算617元", *retained):
+            say(s, text)
+        assert s.register_segments(s.turn_id, s.mode_epoch, [cached], stream_complete=True)
+        assert s.record_playback_ack(s.mode_epoch, s.turn_id, 1, "spoken")
+        assert s.private_memory.save_summary(cached, 4)
+        say(s, f"请忘掉{withdraw}预算")
+        say(s, question)
+        live = readback(s)
+    with opened(tmp_path) as reopened:
+        restarted = readback(reopened)
+
+    for phase, result in (("restarted", restarted), ("live", live)):
+        assert f"pref:budget:{topic}" not in result["facts"], phase
+        assert result["target_hits"] == [], phase
+        assert result["compound_hits"] == [retained[0]], phase
+        for channel in ("summary", "prompt"):
+            text = result[channel]
+            assert all(v in text for v in (*retained, "周日核对清单")), (phase, channel, text)
+            assert "617" not in text.replace(retained[0], ""), (phase, channel, text)
+
+
+def test_round1_bug03_compound_topics_with_a_familiar_suffix_keep_their_own_budgets(tmp_path):
+    compound = {"毕业礼物": "719", "工作室租房": "951", "小型礼物": "185"}
+    with opened(tmp_path) as s:
+        for text in ("我叫林晚", "生日礼物预算260元", "租房预算3500元",
+                     *(f"{topic}预算{value}元" for topic, value in compound.items())):
+            say(s, text)
+        say(s, "忘掉生日礼物预算")
+        say(s, "忘掉租房预算")
+    with opened(tmp_path) as s:
+        for topic, value in compound.items():
+            key = f"pref:budget:{topic}"
+            assert value in active(s.private_memory).get(key, "")
+            assert [h.slot_key for h in s.private_memory.search(f"{topic}预算多少？")] == [key]
+
+
+def test_named_amounts_in_model_summary_after_withdrawal(tmp_path):
+    with opened(tmp_path) as s:
+        for text in ("我叫林晚", "租房预算1800元", "生日礼物预算150元", "咖啡机预算500元"):
+            say(s, text)
+        s.private_memory.save_summary("林晚租房预算1800元，小林生日礼物预算150元，咖啡机预算500元。", 3)
+        say(s, "忘掉我的租房预算吧")
+        say(s, "忘掉生日礼物预算")
+    with opened(tmp_path) as s:
+        recalled = s.private_memory.private_recall_text(s.private_memory.latest_summary()[0])
+        prompt = "".join(m["content"] for m in s.build_chat_messages("我的预算是多少？"))
+        for text in (recalled, prompt):
+            assert "1800" not in text and "150" not in text and "500" in text
+
+
+def test_spoken_dislike_replaces_like_and_can_be_withdrawn(tmp_path):
+    with opened(tmp_path) as s:
+        say(s, "我平时特别喜欢香菜")
+        assert "pref:user_like:香菜" in active(s.private_memory)
+        say(s, "我最近突然讨厌香菜了")
+        assert set(active(s.private_memory)) == {"pref:user_dislike:香菜"}
+        say(s, "其实我现在不再讨厌香菜了")
+        assert not active(s.private_memory)
+
+
+@pytest.mark.parametrize(("who", "other", "owner", "neighbor"), [
+    ("我", "室友", "user", "roommate"), ("室友", "我", "roommate", "user"),
+], ids=["self", "roommate"])
+def test_round1_bug04_stacked_modifiers_and_repeated_preference_changes(tmp_path, who, other, owner, neighbor):
+    stages = [
+        ("喜欢青梅", "like"), ("突然有点讨厌青梅", "dislike"),
+        ("最近开始特别喜欢青梅", "like"), ("现在确实不再喜欢青梅了", None),
+        ("最近突然有些讨厌青梅", "dislike"), ("其实已经不再讨厌青梅了", None),
+    ]
+    kept = {f"pref:{owner}_like:青梅干", f"pref:{neighbor}_like:青梅"}
+    mismatches = []
+
+    def check(s, stage, polarity):
+        wanted = kept | ({f"pref:{owner}_{polarity}:青梅"} if polarity else set())
+        for source, keys in (("active", set(active(s.private_memory))),
+                             ("search", {h.slot_key for h in s.private_memory.search("青梅 青梅干", limit=20)})):
+            if keys != wanted:
+                mismatches.append((stage, source, sorted(keys), sorted(wanted)))
+
+    with opened(tmp_path) as s:
+        say(s, f"{who}喜欢青梅干")
+        say(s, f"{other}喜欢青梅")
+        for utterance, polarity in stages:
+            say(s, who + utterance)
+            check(s, utterance, polarity)
+    with opened(tmp_path) as s:
+        check(s, "restart", None)
+    assert not mismatches, mismatches
+
+
+def test_prohibition_clause_does_not_relearn_revoked_preference(tmp_path):
+    with opened(tmp_path) as s:
+        say(s, "我平时特别喜欢香菜，吃面必加。")
+        say(s, "对了，我最近突然讨厌香菜了，以后别提我喜欢香菜。")
+        assert "pref:user_like:香菜" not in active(s.private_memory)
+        assert active(s.private_memory).get("pref:user_dislike:香菜") == "我讨厌香菜"
+        say(s, "其实我现在不再讨厌香菜了，只是普通无感。")
+        assert "pref:user_like:香菜" not in active(s.private_memory)
+        assert "pref:user_dislike:香菜" not in active(s.private_memory)

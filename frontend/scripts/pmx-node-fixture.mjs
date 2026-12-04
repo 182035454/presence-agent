@@ -8,7 +8,7 @@ import { TGALoader } from "three/examples/jsm/loaders/TGALoader.js";
 import { loadAvatar } from "../src/vrm/avatarRig.ts";
 import { VrmaPlayer } from "../src/vrm/vrmaPlayer.ts";
 
-const hasLocalLiliPmx = existsSync(new URL("../public/mmd/model.pmx", import.meta.url));
+const hasLocalPmx = existsSync(new URL("../public/mmd/model.pmx", import.meta.url));
 
 function stubVrmTextures(t) {
   globalThis.ProgressEvent ??= class extends Event {};
@@ -37,7 +37,7 @@ async function loadBundledPlayer(t, target) {
   return player;
 }
 
-async function loadLili(t, profile) {
+async function loadLocalPmx(t, profile) {
   globalThis.ProgressEvent ??= class extends Event {};
   for (const loader of [THREE.TextureLoader, TGALoader]) {
     t.mock.method(loader.prototype, "load", () => new THREE.Texture());
@@ -78,4 +78,4 @@ export const nativeTypes = ["btDiscreteDynamicsWorld", "btRigidBody", "btGeneric
 export function nativeCounts(ammo) {
   return nativeTypes.map(type => ammo ? Object.keys(ammo.getCache(ammo[type])).length : 0);
 }
-export { clipNames, vrmaFile, hasLocalLiliPmx, loadLili, loadBundledPlayer, serveAmmo, stubVrmTextures };
+export { clipNames, vrmaFile, hasLocalPmx, loadLocalPmx, loadBundledPlayer, serveAmmo, stubVrmTextures };

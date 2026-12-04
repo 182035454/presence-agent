@@ -1,9 +1,11 @@
 """D06 through the ASGI entry points. Only the upstream gate is simulated."""
 import asyncio
 from dataclasses import replace
+from functools import lru_cache
 import io
 import json
 import logging
+import math
 import struct
 import wave
 
@@ -23,12 +25,31 @@ HEADERS = {"X-Control-Token": "fixture-controller", "Content-Type": "audio/wav"}
 LIMIT = 10 * 1024 * 1024
 
 
-def wav(samples=10, rate=16000):
+def _wrap_pcm(pcm, rate=16000):
     buf = io.BytesIO()
     with wave.open(buf, "wb") as output:
         output.setparams((1, 2, rate, 0, "NONE", "not compressed"))
-        output.writeframes(b"\x01\x00" * samples)
+        output.writeframes(pcm)
     return buf.getvalue()
+
+
+@lru_cache(maxsize=8)
+def _vowel(peak, first_formant, second_formant):
+    # A 125 Hz pulse train excites two vowel formants, with a syllable onset and release.
+    n = 4000
+    pcm = []
+    for i in range(n):
+        t = (i % 128) / 16000
+        envelope = min(1, i / 400, (n - 1 - i) / 600)
+        sample = math.sin(math.tau * first_formant * t) + 0.55 * math.sin(math.tau * second_formant * t)
+        pcm.append(round(peak * envelope * math.exp(-220 * t) * sample / 1.55))
+    return struct.pack(f"<{n}h", *pcm)
+
+
+def wav(samples=4000, rate=16000):
+    unit = _vowel(7500, 760, 1280)
+    length = 2 * samples
+    return _wrap_pcm((unit * ((length + len(unit) - 1) // len(unit)))[:length], rate)
 
 
 @pytest.fixture
@@ -65,6 +86,84 @@ def client(app, peer="127.0.0.1"):
         transport=httpx.ASGITransport(app=app, client=(peer, 40001)),
         base_url="http://local.test", trust_env=False,
     )
+
+
+@pytest.mark.parametrize("sample_pair", [(0, 0), (1, -1), (16, -16), (90, 90)],
+                         ids=["digital-silence", "one-bit-floor", "quiet-floor", "microphone-dc-offset"])
+def test_round1_bug05_silence_returns_empty_without_outbound_or_retained_audio(cfg, monkeypatch, sample_pair):
+    from app import local_stt
+
+    raw_buffers, wav_buffers, clients, posts = [], [], [], []
+    nonzero_at_release = []
+
+    class TrackedRaw(bytearray):
+        def __init__(self, *args):
+            super().__init__(*args)
+            raw_buffers.append(self)
+
+        def clear(self):
+            if any(self):
+                nonzero_at_release.append("raw")
+            super().clear()
+
+    class TrackedWav(io.BytesIO):
+        def __init__(self, *args):
+            super().__init__(*args)
+            wav_buffers.append(self)
+
+        def close(self):
+            if not self.closed:
+                with self.getbuffer() as view:
+                    if any(view):
+                        nonzero_at_release.append("canonical")
+            super().close()
+
+    def hallucinating_gate(request):
+        posts.append(request.url.path)
+        return httpx.Response(200, json={"text": "这句话是测试上游凭空返回的。"})
+
+    def open_client(**options):
+        clients.append(1)
+        return httpx.AsyncClient(transport=httpx.MockTransport(hallucinating_gate), **options)
+
+    monkeypatch.setattr(local_stt, "bytearray", TrackedRaw, raising=False)
+    monkeypatch.setattr(local_stt, "BytesIO", TrackedWav)
+    monkeypatch.setattr(local_stt, "AsyncClient", open_client)
+    audio = _wrap_pcm(struct.pack("<hh", *sample_pair) * 8000)
+
+    async def check():
+        async with client(handler_app(cfg)) as api:
+            return await api.post(PATH, headers=HEADERS, content=audio)
+
+    result = asyncio.run(check())
+    assert not any(any(buf) for buf in raw_buffers)
+    assert all(buf.closed or not any(buf.getvalue()) for buf in wav_buffers)
+    assert (result.status_code, result.headers.get("cache-control"), result.json(),
+            len(clients), posts, nonzero_at_release) == (
+        200, "no-store", {"text": "", "mode_epoch": 7}, 0, [], [],
+    )
+
+
+def test_round1_bug05_quiet_voiced_syllables_and_pauses_are_forwarded_intact(cfg, monkeypatch):
+    # Soft synthesised /a/ and /i/ with different formants and a long inter-syllable pause.
+    silence = bytes(16000 * 2)
+    audio = _wrap_pcm(silence + _vowel(900, 760, 1280) + silence + _vowel(650, 310, 2200) + silence)
+    uploads = []
+
+    def gate(request):
+        uploads.append(request.content)
+        return httpx.Response(200, json={"text": "啊咿"})
+
+    upstream(monkeypatch, gate)
+
+    async def check():
+        async with client(handler_app(cfg)) as api:
+            return await api.post(PATH, headers=HEADERS, content=audio)
+
+    result = asyncio.run(check())
+    assert result.status_code == 200 and result.json() == {"text": "啊咿", "mode_epoch": 7}
+    assert len(uploads) == 1
+    assert uploads[0] == audio
 
 
 def test_provider_health_negotiates_stt_without_sending_audio(monkeypatch):

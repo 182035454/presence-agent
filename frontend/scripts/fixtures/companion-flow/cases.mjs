@@ -149,6 +149,19 @@ async function debugPanel() {
   check(toggle, "Cannot find the diagnostics toggle");
   await click(toggle);
   check(host.innerText.includes(marker), "Opening diagnostics did not reveal the request details");
+  const drawer = select("#debug-drawer");
+  check(getComputedStyle(drawer).colorScheme.includes("dark"), "Debug scrollbar does not follow the dark drawer");
+  if (innerWidth <= 640) {
+    const panel = drawer.getBoundingClientRect(), stage = select(".stage-wrap").getBoundingClientRect();
+    const field = input(), dock = select(".chat-dock").getBoundingClientRect();
+    check(panel.top >= stage.bottom - .5 && panel.bottom <= dock.top + .5, "Drawer covers the avatar or chat");
+    check(stage.height > panel.height * 2 && panel.width <= innerWidth, "Stage has too little room with diagnostics open");
+    const style = getComputedStyle(field), canvas = document.createElement("canvas").getContext("2d");
+    canvas.font = style.font;
+    const room = field.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+    check(style.textOverflow === "ellipsis" && canvas.measureText(field.placeholder).width <= room,
+      "Hint is clipped at this viewport");
+  }
   await click(button(debugName));
   check(!host.innerText.includes(marker), "Closing diagnostics left the payload visible");
   check(exposed.length === 0, "Demo controls visible on initial load: " + exposed.join(", "));
@@ -163,8 +176,7 @@ async function cameraErrorLayout() {
     check(visible(pip) && visible(badge), "Expected the camera error and stage badge together");
     const a = pip.getBoundingClientRect(), b = badge.getBoundingClientRect();
     check(a.width > 0 && a.height > 0 && b.width > 0 && b.height > 0, "Empty camera or stage rectangle");
-    check(a.top >= b.bottom || a.bottom <= b.top || a.left >= b.right || a.right <= b.left,
-      "Camera error overlaps the stage badge");
+    check(a.top >= b.bottom + 8 - .5, "Camera error must leave an 8 px gap below the stage badge");
     await click(button(/关闭摄像头错误提示/));
     check(!visible(pip) && visible(badge), "Dismissing the error should leave the stage badge visible");
     return "预览上沿与舞台标签下沿相距 " + (a.top - b.bottom) + " CSS px";

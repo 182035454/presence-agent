@@ -28,7 +28,7 @@ import {
 } from "../src/control/tabControlToken.ts";
 
 import {
-  clipNames, vrmaFile, hasLocalLiliPmx, loadLili, loadBundledPlayer,
+  clipNames, vrmaFile, hasLocalPmx, loadLocalPmx, loadBundledPlayer,
   serveAmmo, stubVrmTextures, nativeCounts,
 } from "./pmx-node-fixture.mjs";
 
@@ -203,7 +203,7 @@ test("仓库自带的 VRM 1.0 经真实加载器解析、取景和更新骨架�
   const json = JSON.parse(file.toString("utf8", 20, 20 + file.readUInt32LE(12)));
   assert.equal(json.extensions.VRMC_vrm.specVersion, "1.0");
   const url = `data:model/gltf-binary;base64,${file.toString("base64")}`;
-  const avatar = await loadAvatar({ url, name: "Seed-san", format: "vrm" }, new THREE.Object3D());
+  const avatar = await loadAvatar({ url, name: "默认 VRM", format: "vrm" }, new THREE.Object3D());
   relaxArms(avatar);
   assert.equal(avatar.physicsStats, undefined);
   const faceManager = avatar.vrm.expressionManager;
@@ -241,7 +241,7 @@ test("仓库自带的 VRM 1.0 经真实加载器解析、取景和更新骨架�
   assert.ok(outerEdge(vrmCamera) < outerEdge(straight)-.08);
 
   const wrist = avatar.bones.rightHand.getWorldPosition(new THREE.Vector3()).project(vrmCamera);
-  assert.ok(wrist.y < -1, "Seed-san forearm attachment stays below the portrait");
+  assert.ok(wrist.y < -1, "Default VRM forearm attachment stays below the portrait");
   checkRenderedVowels(avatar, "vrm");
   assert.ok(height > 1 && height < 2.5 && head.y > height * 0.7);
   const arm = avatar.bones.rightUpperArm, before = arm.quaternion.clone();
@@ -264,8 +264,8 @@ function checkRenderedVowels(rig, format) {
   rig.express(neutral, 0, 0);
 }
 
-test("莉莉原版 PMX 绑定六段动捕，待机时双臂垂在躯干外，互动当帧打断托腮", { skip: !hasLocalLiliPmx }, async t => {
-  const rig = await loadLili(t);
+test("本地 PMX 绑定六段动捕，待机时双臂垂在躯干外，互动当帧打断托腮", { skip: !hasLocalPmx }, async t => {
+  const rig = await loadLocalPmx(t);
   checkRenderedVowels(rig,"pmx");
   const mesh = rig.root, { skeleton } = mesh;
   const vowels = { aa: 0.1, ih: 0.2, ou: 0.3, ee: 0.15, oh: 0.25, energy: 1, closed: 0, activeEpoch: 1, activeTurnId: 1 };
@@ -328,7 +328,7 @@ test("莉莉原版 PMX 绑定六段动捕，待机时双臂垂在躯干外，互
   }
   assert.equal(player.update(4.99, false).state, "idle_loop");
   const before = rig.bones.rightUpperArm.quaternion.clone();
-  assert.equal(player.update(0.02, false).label, "托腮思考");
+  assert.equal(player.update(0.02, false).label, "安静思考");
   assert.equal(player.update(0.9, false).isHabit, true);
   assert.ok(before.angleTo(rig.bones.rightUpperArm.quaternion) > 0.05);
   assert.ok(bone("右人指１").quaternion.angleTo(new THREE.Quaternion()) > 0.02);
@@ -340,9 +340,9 @@ test("莉莉原版 PMX 绑定六段动捕，待机时双臂垂在躯干外，互
   assert.deepEqual(["左足首", "右足首"].map(position), feet);
 });
 
-test("WASM 文件损坏时莉莉仍能加载并播放待机", { skip: !hasLocalLiliPmx }, async t => {
+test("WASM 文件损坏时本地模型仍能加载并播放待机", { skip: !hasLocalPmx }, async t => {
   const requests = await serveAmmo(t, new Uint8Array([0]));
-  const rig = await loadLili(t);
+  const rig = await loadLocalPmx(t);
   t.after(() => rig.dispose());
   assert.deepEqual(requests, ["/libs/ammo.wasm.js", "/libs/ammo.wasm.wasm"]);
   assert.equal(rig.physicsStats.profile, "off");
@@ -353,9 +353,9 @@ test("WASM 文件损坏时莉莉仍能加载并播放待机", { skip: !hasLocalL
   assert.ok(rest.angleTo(arm.quaternion) > 0.1);
 });
 
-test("PMX 关闭物理不请求 Ammo，原版模型仍可播放待机", { skip: !hasLocalLiliPmx }, async t => {
+test("PMX 关闭物理不请求 Ammo，原版模型仍可播放待机", { skip: !hasLocalPmx }, async t => {
   const requests = await serveAmmo(t);
-  const rig = await loadLili(t, "off");
+  const rig = await loadLocalPmx(t, "off");
   t.after(() => rig.dispose());
   const { totalRigidBodies, totalConstraints, ...off } = rig.physicsStats;
   assert.equal(totalRigidBodies, rig.root.geometry.userData.MMD.rigidBodies.length);
@@ -463,7 +463,7 @@ function checkPortraitSkin(mesh, camera) {
   assert.ok(Object.values(visible).every(count => count > 0), JSON.stringify(visible));
 }
 
-test("莉莉真实 Ammo 物理分档，近景保留头发头纱袖口，全量保留裙摆，销毁后无原生对象", { skip: !hasLocalLiliPmx }, async t => {
+test("本地 PMX 真实 Ammo 物理分档，近景保留头发头纱袖口，全量保留裙摆，销毁后无原生对象", { skip: !hasLocalPmx }, async t => {
   const requests = await serveAmmo(t);
   for (const profile of ["portrait", "full"]) await t.test(profile, async t => {
     let physics, updates = 0;
@@ -473,7 +473,7 @@ test("莉莉真实 Ammo 物理分档，近景保留头发头纱袖口，全量�
       assert.ok(dt <= 1 / 30); return step.call(this, dt);
     });
     // Omit the override here to exercise the actual stage default.
-    const rig = await loadLili(t, profile === "full" ? profile : undefined);
+    const rig = await loadLocalPmx(t, profile === "full" ? profile : undefined);
     t.after(() => rig.dispose());
     relaxArms(rig);
     const mesh = rig.root, player = await loadBundledPlayer(t, mesh), mmd = mesh.geometry.userData.MMD, stats = rig.physicsStats;

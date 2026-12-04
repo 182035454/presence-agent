@@ -46,7 +46,7 @@ class FaceBindings {
 
   apply(happy: number, emotion?: RigEmotion) {
     const face = typeof emotion === "object" && emotion ? emotion : emotionProfiles[normalizePhraseEmotion(emotion)].face;
-    // Three arguments retain the original smile (Lily's mouth corners). With
+    // Three arguments retain the original mouth-corner smile. With
     // a fourth argument the idle smile joins the protected facial mix instead.
     const smileChannel: Channel = emotion === undefined ? "legacyHappy" : "happy";
     for (const { influences, index, channels } of this.targets.values()) {
@@ -61,26 +61,76 @@ class FaceBindings {
   }
 }
 
-// Lily's emotion channels are eyebrows and blush. The five vowels and the
+// PMX expression channels use the brows and cheeks. The five vowels and the
 // eyelids keep exclusive ownership even if a replacement PMX aliases a slot.
 const pmxNames: Record<Channel, string[]> = {
   legacyHappy: ["口角上げ", "にこり"],
   happy: ["にこり", "笑眉", "happy", "口角上げ"],
   relaxed: ["にこり2", "にこり", "relaxed"],
   surprised: ["上", "驚き眉", "surprised"],
-  sad: ["困る", "悲しい", "sad"],
-  angry: ["怒り", "怒り眉", "angry"],
-  blush: ["照れ", "照れ2", "blush"],
+  sad: ["困る", "悲しい", "哀眉", "难过", "sad", "brow_sad"],
+  angry: ["怒り", "怒り眉", "怒眉", "生气", "angry", "brow_angry"],
+  blush: ["照れ", "照れ2", "脸红", "頬染め", "blush", "cheek"],
   browLift: ["怪訝右", "右上", "真面目"],
 };
+
+function isolateCheekMorph(mesh: Mesh, morphIndex: number | undefined) {
+  if (morphIndex === undefined) return;
+  const geom = mesh.geometry;
+  const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+  const indexAttr = geom.index;
+  if (!indexAttr || !geom.groups.length || mats.length < 2) return;
+  const cheekVerts = new Set<number>();
+  for (const group of geom.groups) {
+    const mat = mats[group.materialIndex ?? 0];
+    if (!mat || !/cheek|blush|頬|照れ/i.test(mat.name || "")) continue;
+    // MMDLoader leaves diffuse.a=1 decal textures (e.g. 32-bit RGBA TGA cheek overlays) opaque;
+    // enable alpha blending without depth writes so transparent eye-adjacent regions stay clear.
+    if ("map" in mat && mat.map) {
+      mat.transparent = true;
+      mat.depthWrite = false;
+      mat.needsUpdate = true;
+    }
+    for (let i = group.start; i < group.start + group.count; i++) cheekVerts.add(indexAttr.getX(i));
+  }
+  if (!cheekVerts.size) return;
+  const morphs = { ...geom.morphAttributes };
+  let changed = false;
+  for (const kind of ["position", "normal"] as const) {
+    const shapes = geom.morphAttributes[kind];
+    const original = shapes?.[morphIndex];
+    if (!shapes || !original) continue;
+    const base = geom.morphTargetsRelative ? undefined : geom.attributes[kind];
+    let masked: (typeof shapes)[number] | undefined;
+    for (let i = 0; i < original.count; i++) {
+      if (cheekVerts.has(i)) continue;
+      const bx = base?.getX(i) ?? 0, by = base?.getY(i) ?? 0, bz = base?.getZ(i) ?? 0;
+      if (original.getX(i) === bx && original.getY(i) === by && original.getZ(i) === bz) continue;
+      masked ??= original.clone();
+      masked.setXYZ(i, bx, by, bz);
+    }
+    if (masked) {
+      morphs[kind] = shapes.slice();
+      morphs[kind]![morphIndex] = masked;
+      changed = true;
+    }
+  }
+  if (changed) geom.morphAttributes = morphs;
+}
 
 export function bindPmxFace(mesh: Mesh, names: ReadonlyMap<string, number>, protectedIndices: (number | undefined)[]) {
   const protectedMorphs = new Set(protectedIndices.filter((i): i is number => i !== undefined));
   const reserved = new Set(Array.from(protectedMorphs, i => keyOf(mesh, i)));
   const face = new FaceBindings(reserved);
+  // Many cheek decals start behind the skin and emerge only near unit weight.
+  const gain: Partial<Record<Channel, number>> = { blush: 2.2, sad: 1.85, angry: 1.65 };
   for (const channel of ["legacyHappy", ...faceChannels] as const) {
     for (const name of pmxNames[channel]) {
-      if (face.bind(mesh, names.get(name), channel)) break;
+      const idx = names.get(name);
+      if (face.bind(mesh, idx, channel, gain[channel] ?? 1)) {
+        if (channel === "blush") isolateCheekMorph(mesh, idx);
+        break;
+      }
     }
   }
   face.protectVertices(mesh, protectedMorphs);
@@ -120,7 +170,7 @@ export function bindVrmFace(vrm: VRM) {
     }
     return [expression];
   });
-  // Seed-san also has independent, unregistered cheek and brow morphs.
+  // Some rigs also have independent, unregistered cheek and brow morphs.
   const geometryUsers = new Map<BufferGeometry, number>();
   vrm.scene.traverse(object => {
     const mesh = object as Mesh;

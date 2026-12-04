@@ -12,7 +12,7 @@ if TYPE_CHECKING:
     from .memory import DomainMemoryStore
 
 PRIVATE = "private_chat"
-FACT_VERSION = 4
+FACT_VERSION = 5
 RAW_SLOTS = {"", "pref:budget", "pref:gift", "pref:allergy", "pref:user_like", "pref:roommate_like"}
 
 
