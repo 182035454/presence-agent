@@ -7,6 +7,8 @@
 backend/data/
 backend/__pycache__/
 backend/**/__pycache__/
+**/__pycache__/
+*.pyc
 backend/.pytest_cache/
 backend/.venv/
 frontend/node_modules/
