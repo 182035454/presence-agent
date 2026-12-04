@@ -177,7 +177,10 @@ async function appWithPendingTurn(t) {
 test('App enables the private mic from health, interrupts once at audio, sends the released transcript over WS', async t => {
   const { app, reply } = await appWithPendingTurn(t);
   await act(async () => { reply.resolve(Response.json({ text: '新听写', mode_epoch: 1 })); });
-  assert.deepEqual(app.messages('user.message'), [
+  const requests = app.messages('user.message');
+  assert.ok(requests.every(m => /^[a-f0-9-]{36}$/.test(m.client_req_id)));
+  assert.equal(new Set(requests.map(m => m.client_req_id)).size, 2);
+  assert.deepEqual(requests.map(({client_req_id, ...m}) => m), [
     { type: 'user.message', text: '上一条', mode_epoch: 1 }, { type: 'user.message', text: '新听写', mode_epoch: 1 },
   ]);
   assert.equal(app.messages('turn.interrupt').length, 1);

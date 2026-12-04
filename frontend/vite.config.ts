@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
@@ -87,9 +88,9 @@ function checkReleaseTree(root: string, requireReadme = false) {
 }
 
 function safePublicAssetsPlugin() {
-  const publicRoot = path.resolve(__dirname, "public");
+  const publicRoot = fileURLToPath(new URL("./public", import.meta.url));
   const mmdRoot = path.resolve(publicRoot, "mmd");
-  let resolvedOutDir = path.resolve(__dirname, "dist");
+  let resolvedOutDir = fileURLToPath(new URL("./dist", import.meta.url));
 
   const attachMmd404Guard = (middlewares: { use: Function }, serveFromDir: string | null) => {
     middlewares.use("/mmd", (req: any, res: any) => {

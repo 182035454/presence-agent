@@ -27,9 +27,10 @@ const noise = (n, amp = .05) => {
   });
 };
 
-function link() {
+function link(playbackRms = 0) {
   const events = [], clips = [], detector = new VoiceDetector();
   const player = { currentEpoch: 1, currentTurnId: 3, invalidatedThroughTurnId: 0, isPlaying: true, audibleTime: .1,
+    getPlaybackRms: () => playbackRms,
     stopTurn(id) { this.isPlaying = false; this.invalidatedThroughTurnId = id; } };
   const perf = new TurnPerformance(() => player, e => events.push(e));
   perf.phrase({mode_epoch: 1, turn_id: 3}, 'private', '你好', 0);
@@ -44,7 +45,7 @@ function link() {
   return {player, events, clips, detector, endpoint, perf, frame};
 }
 
-test('real PCM → local probability → the audible TurnPerformance scope interrupts once at 300 ms; the onset survives in the WAV', () => {
+test('real PCM and local probability interrupt once at 200 ms, keeping the onset in the WAV', () => {
   const f = link();
   for (let i=0;i<60;i++) f.frame(fan(i));
   for (let i=0;i<45;i++) f.frame(noise(i));
@@ -53,12 +54,12 @@ test('real PCM → local probability → the audible TurnPerformance scope inter
   for (let i=0;i<20;i++) f.frame(silence());
   assert.deepEqual(f.events, []);
   const first = voice(0);
-  for (let i=0;i<14;i++) f.frame(voice(i));
+  for (let i=0;i<9;i++) f.frame(voice(i));
   assert.deepEqual(f.events, []);
-  f.frame(voice(14));
+  f.frame(voice(9));
   assert.deepEqual(f.events, [{type:'turn.interrupt', mode_epoch:1, turn_id:3}]);
   assert.equal(f.player.isPlaying, false);
-  for (let i=15;i<27;i++) f.frame(voice(i));
+  for (let i=10;i<27;i++) f.frame(voice(i));
   for (let i=0;i<35;i++) f.frame(silence());
   assert.equal(f.clips.length, 0);
   f.frame(silence()); // Exactly 720 ms since the last voiced frame.
@@ -96,6 +97,15 @@ test('stationary fan harmonics inside the speech band neither interrupt nor prod
   assert.equal(f.clips.length, 0);
 });
 
+test('a gently modulated held vowel is not classified as stationary after only 240 ms', () => {
+  const detector = new VoiceDetector();
+  const held = i => signal(i, 200, (p, t) => (.975 + .025 * Math.sin(25 * t)) *
+    (.031 * Math.sin(p) + .074 * Math.sin(3 * p) + .035 * Math.sin(5 * p)));
+  const probabilities = Array.from({ length: 20 }, (_, i) => detector.probability(held(i)));
+  assert.ok(probabilities[15] >= .88, 'retain the voiced portion at 320 ms');
+  assert.equal(probabilities[19], 0, 'the long-window stationary decision uses 400 ms of evidence');
+});
+
 test('quiet speech with a weak consonant still barges in, and sub-noise-floor input never opens Whisper', () => {
   const f = link();
   for (let i = 0; i < 60; i++) f.frame(voice(i).map(x => x * .009));
@@ -107,16 +117,40 @@ test('quiet speech with a weak consonant still barges in, and sub-noise-floor in
   assert.equal(f.clips.length, 1);
 });
 
-test('short stops inside a syllable preserve the onset but do not count toward the 300 ms of voice', () => {
+test('a short consonant gap preserves the onset and does not count toward the 200 ms of voice', () => {
   const f = link();
-  for (let i = 0; i < 11; i++) f.frame(voice(i));
+  for (let i = 0; i < 6; i++) f.frame(voice(i));
   for (let i = 0; i < 3; i++) f.frame(silence());
-  for (let i = 0; i < 3; i++) f.frame(voice(i + 14));
+  for (let i = 0; i < 3; i++) f.frame(voice(i + 9));
   assert.equal(f.events.length, 0);
-  f.frame(voice(17)); // 300 ms voiced, 60 ms pause.
+  f.frame(voice(12)); // 200 ms voiced, 60 ms pause.
   assert.equal(f.events.length, 1);
   for (let i = 0; i < 40; i++) f.frame(silence());
   assert.equal(f.clips.length, 1, 'a complete short barge-in is usable even if followed immediately by silence');
+});
+
+test('0.14 RMS playback rejects weak but speech-shaped echo and allows an 80 ms consonant gap', () => {
+  const f = link(.14);
+  for (let i = 0; i < 40; i++) f.frame(voice(i).map(sample => sample * .26));
+  assert.deepEqual(f.events, []);
+  for (let i = 0; i < 5; i++) f.frame(voice(i));
+  for (let i = 0; i < 4; i++) f.frame(silence());
+  for (let i = 5; i < 9; i++) f.frame(voice(i));
+  assert.deepEqual(f.events, []);
+  f.frame(voice(9));
+  assert.deepEqual(f.events, [{ type: 'turn.interrupt', mode_epoch: 1, turn_id: 3 }]);
+});
+
+test('a confirmed 160 ms barge-in reaches Whisper, an isolated impulsive frame never does', () => {
+  const clips = [], endpoint = new SpeechEndpoint(wav => clips.push(wav));
+  endpoint.frame(noise(1, .8), .99, true, false);
+  for (let i = 0; i < 40; i++) endpoint.frame(silence(), 0, true, false);
+  assert.equal(clips.length, 0);
+  for (let i = 0; i < 8; i++) endpoint.frame(voice(i), .99, true, i === 7);
+  for (let i = 0; i < 36; i++) endpoint.frame(silence(), 0, false, false);
+  assert.equal(clips.length, 1);
+  assert.equal(Buffer.from(clips[0]).readUInt32LE(24), rate);
+  assert.ok(Buffer.from(clips[0]).subarray(44).some(sample => sample !== 0));
 });
 
 test('a tentative opening word is retained when a syllable pause delays the actual barge beyond the ring', () => {
@@ -252,17 +286,18 @@ test('App microphone → playing PCM, mouth and actor → scoped WS interrupt, t
     f.app.receive({type:'segment.begin',...tag,text:'我在说话'});
     f.app.receive({type:'audio.chunk',...tag,sample_rate:24000,pcm_b64:pcm.toString('base64')});
   });
+  await f.app.elapse(46);
   performanceTrack.sample(actor, {mode:'private'});
   assert.equal(f.app.stage().subtitle,'我在说话');
   await f.frames(5,fan);
   await f.frames(1,()=>noise(5,.7));
   await f.frames(2,silence);
-  await f.frames(14,voice);
+  await f.frames(9,voice);
   assert.deepEqual(f.app.messages('turn.interrupt'),[]);
   assert.equal(f.app.stage().readInteraction().mouth.activeTurnId,3);
   assert.ok(f.app.stage().readInteraction().mouth.energy>0);
   assert.ok(performanceTrack.sample(actor, {}).upperBody.rightArmPitch > 0);
-  await f.frames(1,()=>voice(14));
+  await f.frames(1,()=>voice(9));
   assert.deepEqual(f.app.messages('turn.interrupt'),[{type:'turn.interrupt',mode_epoch:1,turn_id:3}]);
   assert.ok(f.sources[0].stopped);
   assert.equal(performanceTrack.sample(actor, {}).state, 'interrupt_recoil');
@@ -272,7 +307,7 @@ test('App microphone → playing PCM, mouth and actor → scoped WS interrupt, t
   assert.deepEqual([mouth.aa,mouth.ih,mouth.ou,mouth.ee,mouth.oh,mouth.energy],[0,0,0,0,0,0]);
   assert.ok(f.app.stage().readInteraction().renderMouth.energy > 0, "barge-in retains the visual tail only");
   assert.equal(performanceTrack.waiting,false);
-  await f.frames(6,i=>voice(i+15));
+  await f.frames(6,i=>voice(i+10));
   assert.equal(f.app.stage().readInteraction().renderMouth.energy, 0);
   assert.ok(Object.values(performanceTrack.sample(actor, {}).upperBody).every(value => value === 0));
   await f.frames(37,silence);
@@ -338,7 +373,9 @@ test('public observer uses only its public socket grant and the public epoch',as
   assert.equal(route.searchParams.get('mode'),'public');
   assert.equal(new Headers(options.headers).get('X-Control-Token'),'public-only');
   await act(async()=>reply.resolve(Response.json({text:'公开发言',mode_epoch:1})));
-  assert.deepEqual(f.app.messages('user.message'),[{type:'user.message',mode_epoch:1,text:'公开发言'}]);
+  const [{client_req_id, ...request}] = f.app.messages('user.message');
+  assert.match(client_req_id, /^[a-f0-9-]{36}$/);
+  assert.deepEqual(request,{type:'user.message',mode_epoch:1,text:'公开发言'});
 });
 
 test('delayed speaker speech alone for 800 ms cannot barge in; a second, louder voice overlapping it does',async t=>{

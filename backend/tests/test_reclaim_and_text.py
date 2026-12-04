@@ -47,6 +47,7 @@ def backend(tmp_path, monkeypatch):
         monkeypatch.setattr(main, "session", PresenceSession(private, public))
         monkeypatch.setattr(main, "adapters", ModelAdapters(config))
         monkeypatch.setattr(main, "_connected_clients", {})
+        monkeypatch.setattr(main, "_ws_send_locks", {})
         monkeypatch.setattr(main, "_active_reply_tasks", set())
         monkeypatch.setattr(main, "_active_vision_tasks", {})
         yield main
@@ -422,7 +423,7 @@ def test_automatic_object_can_respond_after_a_partly_streamed_voice_fails(backen
         async with loopback() as address, tab(address) as (ws, _):
             await send(ws, "user.message", mode_epoch=1, text="继续聊")
             await through(ws, "turn.error", source="tts")
-            await through(ws, "turn.done")
+            await through(ws, "turn.done", failed=True, audio_segments=0)
             tag = {"mode_epoch": 1, "obs_id": "after-failed-audio"}
             await send(ws, "obs.begin", **tag, label="cup")
             await send(ws, "obs.frame", **tag, crop_b64="AQ==")
@@ -626,18 +627,47 @@ def test_allowed_browser_origin_does_not_make_a_remote_peer_local(backend):
     async def run():
         async with loopback() as address, tab(address) as (_, first):
             old = first["control_token"]
+        backend.session.start_user_turn("我对海鲜过敏", first["mode_epoch"])
         async with loopback(remote_peer) as address, tab(address) as (remote, initial):
+            assert initial["private_memory_count"] is None and not initial["recent_events"]
             await send(remote, "control.reclaim", mode_epoch=initial["mode_epoch"])
+            await send(remote, "control.auth", control_token=old)
+            await send(remote, "privacy.cut", mode_epoch=initial["mode_epoch"], turn_id=initial["turn_id"])
             await send(remote, "user.message", mode_epoch=initial["mode_epoch"], text=QUESTION)
-            frames = await barrier(remote)
+            frames = await through(remote, "control.denied", action="user.message")
             assert any(f["type"] == "control.denied" and f["action"] == "control.reclaim" for f in frames)
+            for action in ("control.auth", "privacy.cut"):
+                assert any(f["type"] == "control.denied" and f["action"] == action and
+                           f["reason"] == "loopback_required" for f in frames)
             assert not any(f["type"] == "control.granted" or f.get("is_controller") for f in frames)
             assert not TOKEN.search(json.dumps(frames))
-            assert any(f["type"] == "control.denied" and f["action"] == "user.message" for f in frames)
+            assert backend.session.mode == "private" and backend.session.mode_epoch == initial["mode_epoch"]
+            assert backend.session.is_active_turn(initial["turn_id"], initial["mode_epoch"])
+            assert any(e["kind"] == "control.denied" and e.get("action") == "privacy.cut"
+                       for e in backend.session.event_log)
         async with loopback() as address, tab(address) as (owner, _):
             await send(owner, "control.auth", control_token=old)
             await through(owner, "mode.state", is_controller=True)
     asyncio.run(run())
+
+
+def test_unregistered_socket_fallback_never_gets_private_metadata(backend):
+    frames = []
+
+    class Unregistered:
+        async def send_json(self, frame):
+            frames.append(frame)
+
+    session = backend.session
+    session.start_user_turn("我对海鲜过敏", session.mode_epoch)
+    snapshot = session.state_snapshot()
+    assert snapshot["private_memory_count"] == 1
+    asyncio.run(backend._broadcast_mode_state(snapshot, fallback_ws=Unregistered()))
+    received, = frames
+    assert received["is_controller"] is False
+    assert received["private_memory_count"] is None
+    assert received["context_budget"] is None
+    assert received["recent_events"] == []
 
 
 def test_two_local_reclaims_grant_exactly_one_token(backend):
@@ -818,12 +848,115 @@ def test_chat_failure_before_first_phrase_has_safe_chinese_error_and_no_text(bac
             tag = await start_reply(ws, initial, scope)
             frames = await through(ws, "turn.error")
             assert_safe_error(frames[-1], tag, "chat", httpx.ConnectError)
-            assert not any(f["type"] in {"segment.text", "audio.chunk", "segment.end", "playback.ack"} for f in frames)
+            await asyncio.gather(*tuple(backend._active_reply_tasks))
+            frames.extend(await barrier(ws))
+            assert not any(f["type"] in {"segment.text", "audio.chunk", "segment.end", "playback.ack", "turn.done"}
+                           for f in frames)
             other = await barrier(observer)
             assert not any(f["type"] in TURN_EVENTS for f in other)
             exposed = json.dumps([other, await inspect_state(address)], ensure_ascii=False) + caplog.text
             assert all(value not in exposed for value in (DETAIL, API_KEY, QUESTION))
             assert spoken(backend.private_memory) == spoken(backend.public_memory) == []
+    asyncio.run(run())
+
+
+def test_turn_vision_and_control_share_the_socket_send_lock(backend, monkeypatch):
+    async def run():
+        entered, release, inspected, control_received = (asyncio.Event() for _ in range(4))
+        in_flight, overlaps = set(), []
+        original_send, original_receive = main.WebSocket.send_json, main.WebSocket.receive_json
+        original_store = backend.session.store_observation_candidate
+
+        async def observed_send(ws, message, *args, **kwargs):
+            kind = message["type"]
+            if in_flight:
+                overlaps.append((kind, tuple(in_flight)))
+            in_flight.add(kind)
+            try:
+                if kind == "turn.stage":
+                    entered.set()
+                    await release.wait()
+                return await original_send(ws, message, *args, **kwargs)
+            finally:
+                in_flight.discard(kind)
+
+        async def observed_receive(ws, *args, **kwargs):
+            message = await original_receive(ws, *args, **kwargs)
+            if message["type"] == "memory.list":
+                control_received.set()
+            return message
+
+        def observed_store(*args):
+            stored = original_store(*args)
+            if stored:
+                inspected.set()
+            return stored
+
+        monkeypatch.setattr(main.WebSocket, "send_json", observed_send)
+        monkeypatch.setattr(main.WebSocket, "receive_json", observed_receive)
+        monkeypatch.setattr(backend.session, "store_observation_candidate", observed_store)
+        async with loopback() as address, tab(address) as (ws, initial):
+            epoch = initial["mode_epoch"]
+            await send(ws, "user.message", mode_epoch=epoch, text=QUESTION)
+            try:
+                await asyncio.wait_for(entered.wait(), 3)
+                tag = {"obs_id": "concurrent-candidate", "mode_epoch": epoch}
+                await send(ws, "obs.begin", **tag, label="杯子")
+                await send(ws, "obs.frame", **tag, crop_b64="AQ==")
+                await send(ws, "memory.list", mode_epoch=epoch)
+                await asyncio.wait_for(asyncio.gather(inspected.wait(), control_received.wait()), 3)
+                assert in_flight == {"turn.stage"}
+                assert overlaps == []
+            finally:
+                release.set()
+            received = {}
+            while not {"turn.done", "obs.candidate", "memory.items"} <= received.keys():
+                message = json.loads(await asyncio.wait_for(ws.recv(), 3))
+                received[message["type"]] = message
+            assert received["obs.candidate"]["obs_id"] == tag["obs_id"]
+            assert overlaps == []
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("disconnected", [main.WebSocketDisconnect, OSError])
+def test_vision_send_disconnect_is_not_a_provider_failure(backend, disconnected):
+    async def run():
+        class ClosingSocket:
+            async def send_json(self, message):
+                assert message["type"] == "obs.candidate"
+                raise disconnected()
+
+        session = backend.session
+        assert session.claim_initial_controller("owner")
+        assert session.begin_observation("window-closed", "杯子", 1, owner_conn_id="owner")
+        await backend._inspect_frame(ClosingSocket(), "owner", "window-closed", 1, "杯子", "AQ==")
+        assert session.get_observation("window-closed").candidate_ready
+        assert not any(e["kind"] == "vision.failed" for e in session.event_log)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("request_id,fail", [("local-request-success", False), ("local-request-error", True),
+                                              (None, False)])
+def test_client_request_id_round_trips_only_to_its_own_turn(backend, monkeypatch, request_id, fail):
+    async def broken_chat(*args, **kwargs):
+        raise httpx.ConnectError("fixture connection closed")
+        yield
+
+    if fail:
+        monkeypatch.setattr(backend.adapters, "generate_reply", broken_chat)
+
+    async def run():
+        async with loopback() as address, tab(address) as (ws, _), tab(address) as (peer, _):
+            data = {"client_req_id": request_id} if request_id is not None else {}
+            await send(ws, "user.message", mode_epoch=1, text=QUESTION, **data)
+            frames = await through(ws, "turn.error" if fail else "turn.done")
+            expected = {"turn.error"} if fail else {"turn.stage", "segment.text", "segment.begin", "turn.done"}
+            assert expected <= {f["type"] for f in frames}
+            for frame in frames:
+                if frame["type"] in TURN_EVENTS or (frame["type"] == "mode.state" and frame["turn_id"] == 1):
+                    assert ("client_req_id" in frame) == (request_id is not None)
+                    assert frame.get("client_req_id") == request_id
+            assert all("client_req_id" not in f for f in await barrier(peer))
     asyncio.run(run())
 
 

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from sqlite3 import Row
 from typing import TYPE_CHECKING, NamedTuple
 
-from .facts import needs_topic_upgrade, opposite_preference_slot
+from .facts import BUDGET_OWNER_NAME_SLOTS, fact_value, needs_topic_upgrade, opposite_preference_slot
 
 if TYPE_CHECKING:
     from .memory import DomainMemoryStore
@@ -117,7 +117,7 @@ def migrate_private_rows(store: DomainMemoryStore, extractor) -> int:
             {
                 name
                 for r in all_rows.values()
-                if r["slot_key"] in ("pref:identity:name", "pref:identity:nickname")
+                if r["slot_key"] in BUDGET_OWNER_NAME_SLOTS
                 and (name := fact_value(r["slot_key"], r["content"]))
             },
             key=len,

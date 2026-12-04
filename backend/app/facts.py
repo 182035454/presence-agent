@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Callable, Iterator
 
 _CLAUSE_SPLIT_RE = re.compile(
     r"(?<=[，,。！!？?；;\n])|(?:而且|并且|但是|可是|所以|因此|同时)|(?=另外|顺便)"
@@ -11,7 +12,11 @@ _CLAUSE_SPLIT_RE = re.compile(
 _CLAUSE_TRIM_RE = re.compile(r"^[，,。！!；;\s]+|[，,。！!；;\s]+$")
 _QUESTION_END_RE = re.compile(r"[?？]\s*$")
 _QUESTION_WORD_RE = re.compile(
-    r"(多少|什么|哪[个里种些儿]|怎么|为何|为什么|几[个元块点次天]|是不是|有没有|能否|能不能|记得.*吗|吗[。！？!?]?$|呢[。！？!?]?$)"
+    r"多少|什么|哪[个里种些儿]|(?<![不没])怎么|为何|为什么|几[个元块点次天]|是不是|有没有|能否|能不能|记得.*吗|吗[。！？!?]?$"
+)
+_SHORT_NE_QUESTION_RE = re.compile(r"(?:那|你|她|他|它|这个|那个|预算|礼物|室友).{0,4}呢[。！？!?]?")
+BUDGET_OWNER_NAME_SLOTS = (
+    "pref:identity:name", "pref:identity:nickname", "pref:identity:roommate:name", "pref:identity:roommate:nickname",
 )
 _KNOWN_TOPICS = r"生日礼物|生日礼品|生日|礼物|礼品|租房子?|租屋|房租|租金"
 # An unquoted topic is the noun phrase immediately qualifying a field. A preceding
@@ -185,17 +190,7 @@ _GENERAL_FACT_RE = re.compile(r"(记住|别忘了|我叫|名字是|住在|习惯
 
 def is_question_text(text: str) -> bool:
     clean = text.strip()
-    if not clean:
-        return False
-    if _QUESTION_END_RE.search(clean):
-        return True
-    if _QUESTION_WORD_RE.search(clean):
-        # Allow declarative statements ending with a soft modal particle ("住在海淀区呢。")
-        if re.search(r"(多少|什么|哪个|哪里|哪种|吗|是不是|有没有|记得.*吗)", clean):
-            return True
-        if re.fullmatch(r"(?:那|你|她|他|它|这个|那个|预算|礼物|室友).{0,4}呢[。！？!?]?", clean):
-            return True
-    return False
+    return bool(_QUESTION_END_RE.search(clean) or _QUESTION_WORD_RE.search(clean) or _SHORT_NE_QUESTION_RE.fullmatch(clean))
 
 
 def extract_public_fact_ops(text: str, event_id: str) -> list[tuple]:
@@ -230,13 +225,12 @@ def _clean_allergen_items(raw_segment: str) -> list[str]:
     return items
 
 
-_FORGET_IMPERATIVE_RE = re.compile(
-    r"^(?:请(?:你|帮我)?|麻烦(?:你)?|帮我|你(?:可以|能不能)?|能不能|可以|忘掉|抹掉|清除|(?:不要|别)(?:再)?(?:记|保存))"
-)
-_FORGET_EXPLICIT_TAIL_RE = re.compile(r"(?:记忆|记录|信息|这件事|吧|好吗|可以吗)$")
+_FORGET_CONTEXT_RE = re.compile(r"记忆|记录|信息|(?:刚才|之前)说的|(?:别|不要)(?:再)?(?:记|保存)")
 
 
-def split_private_forget_ops(text: str, owner_names: tuple[str, ...] = ()) -> tuple[list[tuple] | None, str]:
+def split_private_forget_ops(
+    text: str, owner_names: tuple[str, ...] = (), *, known_entity: Callable[[str], bool] | None = None,
+) -> tuple[list[tuple] | None, str]:
     """Split explicit forget clauses from ordinary follow-up clauses. Returns (None, text) for normal chat."""
     clean = text.strip(_PUNCT)
     # A command may follow a greeting or occupy one clause of a longer utterance.
@@ -258,13 +252,10 @@ def split_private_forget_ops(text: str, owner_names: tuple[str, ...] = ()) -> tu
         match = _FORGET_REQUEST_RE.fullmatch(clause)
         if match:
             clause_ops = _forget_target_ops(match, owner_names)
-            has_imperative = bool(_FORGET_IMPERATIVE_RE.search(clause) or _FORGET_EXPLICIT_TAIL_RE.search(clause))
-            is_bare_past_statement = (
-                not has_imperative
-                and clause.endswith("了")
-                and (not clause_ops or all(op[0] == "forget_entity" for op in clause_ops))
-            )
-            if is_bare_past_statement:
+            if not (_FORGET_CONTEXT_RE.search(clause) or any(
+                op[0] != "forget_entity" or (known_entity is not None and known_entity(op[1]))
+                for op in clause_ops
+            )):
                 other_clauses.append(clause)
                 continue
             requested = True
@@ -284,7 +275,7 @@ def extract_private_forget_ops(text: str, owner_names: tuple[str, ...] = ()) -> 
 
 def _forget_target_ops(match: re.Match, owner_names: tuple[str, ...]) -> list[tuple]:
     target = (match["object"] or match["target"]).strip(_PUNCT)
-    target = re.sub(r"^(?:关于|有关|之前说的|我(?:刚才|之前)说的|那条关于)", "", target)
+    target = re.sub(r"^(?:(?:我)?(?:刚才|之前)说的|关于|有关|那条关于)+", "", target)
     target = _FORGET_TAIL_RE.sub("", target).strip(_PUNCT)
     if not target or _CLAUSE_TRIM_RE.sub("", target) in ("所有", "全部", "一切"):
         return []
@@ -334,9 +325,10 @@ _PROHIBITION_CLAUSE_RE = re.compile(r"^(?:以后|今后|之后|以后请|请)?(?
 
 def _private_clauses(text: str) -> list[str]:
     clauses: list[str] = []
-    for segment in re.split(r"[，,。！!？?；;\n]+", text):
+    for segment in re.split(r"(?<=[？?])|[，,。！!；;\n]+", text):
         cleaned_seg = _CLAUSE_TRIM_RE.sub("", segment)
-        if not cleaned_seg or _PROHIBITION_CLAUSE_RE.search(cleaned_seg):
+        # Keep a question together before splitting at embedded assertions ("能不能记住我喜欢猫").
+        if not cleaned_seg or is_question_text(cleaned_seg) or _PROHIBITION_CLAUSE_RE.search(cleaned_seg):
             continue
         for piece in _CLAUSE_SPLIT_RE.split(cleaned_seg):
             clause = _CLAUSE_TRIM_RE.sub("", piece)
@@ -512,6 +504,18 @@ def same_value(slot: str, claim: str, current: str) -> bool:
         return any(a == b and (not limit or limit == other)
                    for a, limit in budget_values(claim) for b, other in allowed)
     return claim == fact_value(slot, current)
+
+
+def historical_fact_claims(text: str, owner_names: tuple[str, ...]) -> Iterator[tuple[str, str]]:
+    ops, _ = extract_private_fact_ops(text, "historical", owner_names=owner_names)
+    for op in ops:
+        if op[0] == "add":
+            yield op[3], op[2]
+    # Assistant turns and old summaries sometimes describe the user's identity in second person.
+    for clause in _private_clauses(text):
+        for identity in _RECALL_IDENTITY_RE.finditer(clause):
+            if identity["owner"] in ("你", "您"):
+                yield _identity_slot(None, identity["field"]), identity["value"]
 
 
 @dataclass

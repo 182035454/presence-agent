@@ -5,6 +5,8 @@ export const FRAME_SAMPLES = MIC_RATE / 50; // 20 ms
 const PRE_ROLL = 20; // 400 ms also covers the allowed gaps between syllables during barge-in.
 const END_SILENCE = 36;
 const MIN_VOICE = 13;
+const MIN_BARGED_VOICE = 8;
+const STATIONARY_WINDOW = 20;
 const MAX_FRAMES = 20 * 50;
 
 // Second-order Butterworth filters; keep delay elements across microphone frames.
@@ -32,8 +34,8 @@ export class VoiceDetector {
   private noise = .0012;
   private continuation = 0;
   private strongFrames = 0;
-  private readonly levels = new Float32Array(12);
-  private readonly fractions = new Float32Array(12);
+  private readonly levels = new Float32Array(STATIONARY_WINDOW);
+  private readonly fractions = new Float32Array(STATIONARY_WINDOW);
   private levelIndex = 0;
   private levelsSeen = 0;
   private previousLevel = 0;
@@ -42,6 +44,7 @@ export class VoiceDetector {
   private stationary(level: number, fraction: number) {
     if (level < .0015) {
       this.levelsSeen = 0;
+      this.levelIndex = 0;
       return false;
     }
     // Two-frame averages reduce beating between the pitch period and our 20 ms clock.
@@ -52,9 +55,19 @@ export class VoiceDetector {
     this.previousFraction = fraction;
     this.levelIndex = (i + 1) % this.levels.length;
     this.levelsSeen = Math.min(this.levelsSeen + 1, this.levels.length);
-    return this.levelsSeen === this.levels.length
-      && Math.max(...this.levels) < 1.075 * Math.min(...this.levels)
-      && Math.max(...this.fractions) - Math.min(...this.fractions) < .065;
+    if (this.levelsSeen < 8) return false;
+    let low = Infinity, high = 0, lowFraction = Infinity, highFraction = 0;
+    for (let j = 0; j < this.levelsSeen; j++) {
+      low = Math.min(low, this.levels[j]);
+      high = Math.max(high, this.levels[j]);
+      lowFraction = Math.min(lowFraction, this.fractions[j]);
+      highFraction = Math.max(highFraction, this.fractions[j]);
+    }
+    const fullWindow = this.levelsSeen === this.levels.length;
+    // An almost invariant harmonic onset can be rejected before a 200 ms barge-in.
+    // The looser stationary-envelope test needs all 400 ms of evidence.
+    return high < (fullWindow ? 1.075 : 1.03) * low
+      && highFraction - lowFraction < (fullWindow ? .065 : .04);
   }
 
   probability(frame: Float32Array): number {
@@ -138,6 +151,7 @@ export class SpeechEndpoint {
   private count = 0;
   private audio: Float32Array[] | null = null;
   private confirmed = false;
+  private barged = false;
   private run = 0;
   private voiced = 0;
   private quiet = 0;
@@ -156,7 +170,7 @@ export class SpeechEndpoint {
     for (const frame of this.audio ?? []) frame.fill(0);
     this.next = this.count = 0;
     this.audio = null;
-    this.confirmed = false;
+    this.confirmed = this.barged = false;
     this.voiced = this.quiet = this.run = 0;
     this.tail = afterPlayback ? 10 : 0;
     this.tailVoiced = 0;
@@ -166,10 +180,11 @@ export class SpeechEndpoint {
   private finish() {
     // Endpointing waits for 720 ms, but Whisper only needs a short tail to keep soft final consonants.
     const end = (this.audio?.length ?? 0) - Math.max(0, this.quiet - 6);
-    const wav = this.audio && this.confirmed && this.voiced >= MIN_VOICE ? encodePcm16Wav(this.audio.slice(0, end)) : null;
+    const minimum = this.barged ? MIN_BARGED_VOICE : MIN_VOICE;
+    const wav = this.audio && this.confirmed && this.voiced >= minimum ? encodePcm16Wav(this.audio.slice(0, end)) : null;
     for (const frame of this.audio ?? []) frame.fill(0);
     this.audio = null;
-    this.confirmed = false;
+    this.confirmed = this.barged = false;
     this.voiced = this.quiet = this.run = this.tailVoiced = 0;
     if (wav) this.deliver(wav);
   }
@@ -200,6 +215,7 @@ export class SpeechEndpoint {
       return;
     }
     this.run = voiced ? this.run + 1 : 0;
+    if (barged) this.barged = true;
     if (!this.audio) {
       this.before[this.next].set(samples);
       this.beforeVoiced[this.next] = voiced ? 1 : 0;

@@ -125,6 +125,8 @@ export async function withApp(run, { initial = state(), health = providerHealth(
   window.AudioContext = class extends OfflineAudioContext {
     constructor() { super(1, 4800, 24000); audio.push(this); }
     get state() { return "running"; }
+    // Keep event-order cases on BufferSource. The separate native worklet case loads the actual module.
+    get audioWorklet() { return undefined; }
   };
   window.confirm = () => true;
   window.SpeechRecognition = window.webkitSpeechRecognition = undefined;

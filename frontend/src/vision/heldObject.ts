@@ -5,6 +5,8 @@ export const handheldCategories = [
   "cake", "potted plant", "handbag", "backpack", "umbrella", "toothbrush", "sports ball",
 ] as const;
 export interface ObjectHit { label: typeof handheldCategories[number]; box: Box; cropB64?: string }
+export const HELD_EXPIRE_MS = 1200;
+const HELD_BEGIN_MS = 1000;
 
 export function nearFace(object: Box, face: Box) {
   const dx = Math.abs(object.originX + object.width / 2 - face.originX - face.width / 2);
@@ -29,23 +31,28 @@ export class HeldObject {
   lastSeen = 0;
   active = false;
 
+  needsCrop(now: number): boolean {
+    return !this.active && this.label !== null && now - this.since >= HELD_BEGIN_MS
+      && now - this.lastSeen <= HELD_EXPIRE_MS;
+  }
+
   update(hit: ObjectHit | undefined, now: number): "begin" | "end" | undefined {
+    if (this.expire(now)) return "end";
     if (hit && (hit.label === this.label || !this.active)) {
-      if (hit.label !== this.label || now - this.lastSeen > 600) this.since = now;
+      if (hit.label !== this.label || now - this.lastSeen > HELD_EXPIRE_MS) this.since = now;
       this.label = hit.label;
       this.lastSeen = now;
-      if (!this.active && now - this.since >= 1000) {
+      if (this.needsCrop(now)) {
         this.active = true;
         return "begin";
       }
     } else if (!this.active) {
       this.label = null;
     }
-    return this.expire(now);
   }
 
   expire(now: number): "end" | undefined {
-    if (this.active && now - this.lastSeen >= 600) {
+    if (this.active && now - this.lastSeen > HELD_EXPIRE_MS) {
       this.reset();
       return "end";
     }

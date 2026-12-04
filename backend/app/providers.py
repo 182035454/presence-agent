@@ -393,6 +393,7 @@ class ModelAdapters:
 
         http_accepted = False
         last_status: int | None = None
+        completed = has_content = False
         try:
             async with httpx.AsyncClient(timeout=30.0, trust_env=not is_loopback_url(url)) as client:
                 async with client.stream("POST", url, headers=headers, json=payload) as resp:
@@ -408,17 +409,33 @@ class ModelAdapters:
                             continue
                         data = line[5:].strip()
                         if data == "[DONE]":
+                            completed = True
                             break
-                        if not data or data.lower() in ("ping", "keepalive", "keep-alive"):
+                        if not data:
                             continue
-                        frame = json.loads(data)
+                        try:
+                            frame = json.loads(data)
+                        except json.JSONDecodeError:
+                            # Some gateways send plain-text heartbeats as SSE data.
+                            # A malformed structured frame still indicates a broken stream.
+                            if data.startswith(("{", "[")):
+                                raise
+                            continue
                         choices = frame.get("choices") if isinstance(frame, dict) else None
                         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
                             continue
-                        delta = choices[0].get("delta")
+                        choice = choices[0]
+                        if isinstance(choice.get("finish_reason"), str) and choice["finish_reason"]:
+                            completed = True
+                        delta = choice.get("delta")
                         token = delta.get("content") if isinstance(delta, dict) else None
                         if isinstance(token, str) and token:
+                            has_content |= bool(token.strip())
                             yield token
+                    if not has_content:
+                        raise ValueError("Chat stream had no content")
+                    if not completed:
+                        raise ValueError("Chat stream ended before completion")
         except Exception as exc:
             if http_accepted:
                 # HTTP 2xx was received, then streaming/SSE decoding failed mid-body

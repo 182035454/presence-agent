@@ -36,6 +36,24 @@ test('private mode needs both local models and manual input remains available', 
   }
 })
 
+test('200 ms voice threshold counts neither an 80 ms tolerated gap nor voice across a 100 ms gap', () => {
+  const events = [];
+  const c = new VadInterruptController(e => events.push(e));
+  c.begin(tag, ready);
+  const frame = (samples, probability) => c.frame({
+    ...tag, samples, probability, playing: true, sampleRate: 16000, noiseCalibrated: true,
+  });
+  const quiet = new Float32Array(320);
+  for (let i = 0; i < 5; i++) frame(pcm, .99);
+  for (let i = 0; i < 5; i++) frame(quiet, 0);
+  for (let i = 0; i < 5; i++) frame(pcm, .99);
+  for (let i = 0; i < 4; i++) frame(quiet, 0);
+  for (let i = 0; i < 4; i++) frame(pcm, .99);
+  assert.deepEqual(events, []);
+  frame(pcm, .99);
+  assert.deepEqual(events, [{ type: 'turn.interrupt', ...tag }]);
+})
+
 test('energy fallback without a probability, reset at a new epoch, silence and invalid frames', () => {
   const events = []
   const c = new VadInterruptController(e => events.push(e))

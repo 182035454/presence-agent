@@ -6,7 +6,7 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { MMDPhysics } from "three/examples/jsm/animation/MMDPhysics.js";
 import { VRMAnimationLoaderPlugin } from "@pixiv/three-vrm-animation";
 import { HeldObject, cropJpeg, gazePoint, nearFace } from "../src/vision/heldObject.ts";
-import { applyIdleArms, applySpeakingArms, framePortrait, loadAvatar, relaxArms } from "../src/vrm/avatarRig.ts";
+import { applyIdleArms, framePortrait, loadAvatar, relaxArms } from "../src/vrm/avatarRig.ts";
 import { createMmdAnimationClip, VrmaPlayer } from "../src/vrm/vrmaPlayer.ts";
 import { FirstSpeechWait } from "../src/audio/firstSpeechWait.ts";
 import { selectPortraitBodies } from "../src/vrm/pmxPhysicsProfile.ts";
@@ -104,7 +104,7 @@ test("松手只提交最终转写；隐私切断或旧听写回调绝不发送",
   assert.deepEqual(sent, ["提前识别", "松开后的终稿"]);
 });
 
-test("举物满一秒才开始，消失六百毫秒结束，镜像不改变视频裁图", () => {
+test("举物满一秒才开始，两次推理相隔 900ms 仍连续，超过 1200ms 才过期", () => {
   const face = { originX: 220, originY: 90, width: 85, height: 100 };
   const box = { originX: 330, originY: 100, width: 76, height: 87 };
   const hit = { label: "cup", box };
@@ -119,9 +119,15 @@ test("举物满一秒才开始，消失六百毫秒结束，镜像不改变视�
   assert.equal(held.update(hit, 2080), "begin");
   assert.equal(held.update(hit, 2440), undefined);
   assert.equal(held.update(undefined, 2800), undefined);
-  assert.equal(held.expire(3039), undefined);
-  assert.equal(held.expire(3040), "end");
+  assert.equal(held.expire(3340), undefined);
+  assert.equal(held.active, true);
+  assert.equal(held.update(hit, 3340), undefined);
+  assert.equal(held.expire(4540), undefined);
+  assert.equal(held.expire(4541), "end");
   assert.ok(!held.active);
+  assert.equal(held.update(hit, 5000), undefined);
+  assert.equal(held.update(hit, 5900), undefined);
+  assert.equal(held.update(hit, 6800), "begin");
 
   const video = { videoWidth: 640, videoHeight: 360 };
   let drawn;
@@ -497,11 +503,10 @@ test("本地 PMX 真实 Ammo 物理分档，近景保留头发头纱袖口，全
       const pose = actor.sample(i/60);
       const joints = [rig.bones.rightShoulder,rig.bones.rightUpperArm,rig.bones.rightLowerArm,rig.bones.chest];
       const beforeBeat = joints.map(b => b.quaternion.clone());
-      applySpeakingArms(rig,pose.upperBody);
       rig.bones.chest.rotateX(pose.upperBody.chestPitch);
       rig.bones.head.rotation.x = pose.eyeHead.headPitch;
       rig.bones.head.rotation.y = i < 30 ? 0.25 : 0.25 * Math.cos((i - 30) * 0.035);
-      rig.update(i === 0 ? 0.2 : 1 / 60);
+      rig.update(i === 0 ? 0.2 : 1 / 60, pose.upperBody);
       for (const v of cloth) {
         v.swing = Math.max(v.swing, v.b.quaternion.angleTo(v.bind));
         if (i >= 15) {
@@ -622,14 +627,15 @@ test("停声延迟统计正确计算 30 次采样的 P50/P95 与含淡出上限"
   assert.equal(summary.fadeZeroP95, 23.2);
 });
 
-test("PcmPlayer 独立 GainNode 淡出不被后续公开句解除，且乱序完成正确推进前缀、挂起时不假亮字幕", async () => {
+test("PcmPlayer 独立 GainNode 淡出不被后续公开句解除，且乱序完成正确推进前缀、挂起时不假亮字幕", async t => {
   const starts = [], acks = [], sources = [], gains = [];
   let ctxState = "suspended";
+  let clock = 0;
   let resolveResume;
   const resumePromise = new Promise(resolve => { resolveResume = resolve; });
   const prevAudio = globalThis.AudioContext;
   globalThis.AudioContext = class {
-    currentTime = 0;
+    get currentTime() { return clock; }
     destination = {};
     get state() { return ctxState; }
     resume() { return resumePromise; }
@@ -664,6 +670,7 @@ test("PcmPlayer 独立 GainNode 淡出不被后续公开句解除，且乱序完
   };
   try {
     const player = new PcmPlayer(a => acks.push(a.segment_id), (_e, _t, seg) => starts.push(seg));
+    t.after(() => player.dispose());
     const pcm = Buffer.alloc(1600).toString("base64");
     for (const [id, hz] of [[1, 32000], [2, 24000]]) {
       player.beginSegment(1, 1, id);
@@ -676,6 +683,9 @@ test("PcmPlayer 独立 GainNode 淡出不被后续公开句解除，且乱序完
     resolveResume();
     await Promise.resolve();
     await Promise.resolve();
+    assert.deepEqual(starts, [], "处于首片预缓冲时字幕也不能提前出现");
+    clock = .046;
+    player.getMouthFrame();
     assert.ok(starts.includes(1));
 
     // Out-of-order completion: segment 2 finishes before segment 1 -> contiguous prefix must advance to 2
@@ -702,7 +712,6 @@ test("PcmPlayer 独立 GainNode 淡出不被后续公开句解除，且乱序完
     assert.equal(gains[1].rampedToZero, true);
     sources.at(-1).finish();
     assert.equal(gains[1].disconnected, true);
-    player.dispose();
   } finally {
     globalThis.AudioContext = prevAudio;
   }
@@ -916,10 +925,11 @@ test("PCM16 以 24/32 kHz 入队，在实际输出样本处切换五元音并冲
     const turn = idx + 1;
     ctx.currentTime = 3 * turn;
     assert.ok(player.beginSegment(1, turn, 1, "啊咿呜诶哦"));
+    const firstSource = ctx.sources.length;
     for (const pair of formants) player.enqueuePcmBase64(1, turn, 1, vowelPcm(rate, 0.12, ...pair), rate);
     player.markSegmentEnd(1, turn, 1);
     assert.ok(mouthSilent(player.getMouthFrame()));
-    const start = ctx.sources.at(-5).startAt;
+    const start = ctx.sources[firstSource].startAt;
     for (const [i, vowel] of Object.keys(VRM_MOUTH).entries()) {
       ctx.currentTime = start + ctx.outputLatency + 0.12 * i + 0.08;
       const frame = player.getMouthFrame();
@@ -962,6 +972,7 @@ test("手动抢话同步停声、闭嘴和清字幕，手势在 140 ms 内收回
   speak(1, 4);
   assert.equal(track.sample(actor, {}).state, "think");
   ctx.currentTime = ctx.sources.at(-1).startAt + ctx.outputLatency + 0.01;
+  player.getMouthFrame();
   assert.notEqual(track.sample(actor, {}).state, "think");
   ctx.currentTime = ctx.sources.at(-1).startAt + ctx.outputLatency + 0.33;
   assert.ok(track.sample(actor, {}).upperBody.rightElbowFlex > 0.05);
@@ -1058,4 +1069,30 @@ test("服务端合成阶段即时切换、等待期打断和跨轮隔离", t => 
   assert.equal(states.at(-1),"thinking");
   assert.ok(wait.onStage({...event, turn_id:6}, {...scope,turnFloor:5}, cancel));
   assert.equal(states.at(-1),"preparing");
+});
+
+test("五秒内连续取消两次后，新请求进入合成，旧请求按自己的标识匹配", t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const phases = [];
+  const wait = new FirstSpeechWait(phase => phases.push(phase));
+  wait.start(1, 2, "request-a");
+  assert.ok(wait.interrupt(1));
+  t.mock.timers.tick(200);
+  wait.start(1, 2, "request-b");
+  assert.ok(wait.interrupt(1));
+  t.mock.timers.tick(300);
+  wait.start(1, 2, "request-c");
+  const event = { mode: "private", mode_epoch: 1, turn_id: 6, stage: "synthesizing", client_req_id: "request-c" };
+  const scope = { mode: "private", epoch: 1, controller: true, turnFloor: 2, lastTurn: 2 };
+  const stopped = [];
+  assert.ok(wait.onStage(event, scope, (epoch, turn, requestId) => {
+    if (!wait.takeCancelledTurn(epoch, turn, requestId)) return false;
+    stopped.push(turn);
+    return true;
+  }));
+  assert.equal(phases.at(-1), "preparing");
+  assert.deepEqual(stopped, []);
+  assert.equal(wait.takeCancelledTurn(1, 5, "request-b"), true);
+  assert.equal(wait.takeCancelledTurn(1, 4, "request-a"), true);
+  assert.equal(wait.takeCancelledTurn(1, 6, "request-c"), false);
 });

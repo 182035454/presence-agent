@@ -1,6 +1,6 @@
 import React, { memo, useEffect, useRef, useState } from "react";
 import * as THREE from "three";
-import { loadAvatar, relaxArms, applySpeakingArms, framePortrait, portraitFov, type AvatarRig, type AvatarSource } from "./avatarRig";
+import { loadAvatar, relaxArms, framePortrait, portraitFov, type AvatarRig, type AvatarSource } from "./avatarRig";
 import { IdleBehavior } from "./idleBehavior";
 import { VrmaPlayer } from "./vrmaPlayer";
 import { GazeTarget } from "../types";
@@ -63,6 +63,7 @@ const VrmStageImpl: React.FC<VrmStageProps> = ({
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [statusText, setStatusText] = useState<string>("正在加载 3D 角色...");
+  const [contextRev, setContextRev] = useState(0);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -129,7 +130,7 @@ const VrmStageImpl: React.FC<VrmStageProps> = ({
     let disposed = false;
     setStatusText(`正在加载 ${source.name}…`);
     loadAvatar(source, lookTargetObj).then(avatar => {
-      if (disposed) { avatar.dispose(); return; }
+      if (disposed || contextLost) { avatar.dispose(); return; }
       rig = avatar;
       // PMX clips read the inverse bind matrices even when downloads finish after relaxArms.
       player = VrmaPlayer.load(avatar.vrm ?? avatar.root as THREE.SkinnedMesh);
@@ -145,7 +146,7 @@ const VrmStageImpl: React.FC<VrmStageProps> = ({
       pitchRollSign = avatar.root.getWorldDirection(new THREE.Vector3()).z < 0 ? -1 : 1;
       clock.start();
     }).catch(() => {
-      if (!disposed) setStatusText(source.format === "pmx"
+      if (!disposed && !contextLost) setStatusText(source.format === "pmx"
         ? "未能加载 PMX：请将 model.pmx 与原贴图目录放入 frontend/public/mmd/"
         : "未能加载 VRM：请选择有效的 .vrm 文件");
     });
@@ -227,7 +228,6 @@ const VrmStageImpl: React.FC<VrmStageProps> = ({
           chestBaseY = chest.position.y;
           chest.position.y += acting.ambient.breathMeters * portrait.height / 1.6;
         }
-        applySpeakingArms(rig, body);
         const headShare = neck ? 0.5 : 1;
         rotateBone(neck, pitch * 0.5, yaw * 0.5, 0);
         rotateBone(head, pitch * headShare, yaw * headShare, smooth.headZ * gazeWeight + acting.eyeHead.headRoll);
@@ -243,7 +243,7 @@ const VrmStageImpl: React.FC<VrmStageProps> = ({
           rotateBone(eye, -(smooth.eyeY * 0.16 + eyePitch) * gazeWeight, (smooth.eyeX * 0.26 + eyeYaw) * gazeWeight, 0);
         }
         rig.express(interaction.renderMouth ?? interaction.mouth, smooth.blinkFloor + (1 - smooth.blinkFloor) * acting.ambient.blink, idleSmile, acting.face);
-        rig.update(dt);
+        rig.update(dt, body);
       }
 
       renderer.render(scene, camera);
@@ -260,17 +260,13 @@ const VrmStageImpl: React.FC<VrmStageProps> = ({
       setStatusText("WebGL 上下文丢失，正在等待恢复...");
     };
     const onContextRestored = () => {
-      if (disposed) return;
-      contextLost = false;
-      setStatusText(rig ? `${source.name}` : "正在恢复 3D 角色...");
-      clock.getDelta();
-      animate();
+      if (!disposed && contextLost) setContextRev(n => n + 1);
     };
     renderer.domElement?.addEventListener?.("webglcontextlost", onContextLost, false);
     renderer.domElement?.addEventListener?.("webglcontextrestored", onContextRestored, false);
 
     const onResize = () => {
-      if (!container || container.clientWidth <= 0 || container.clientHeight <= 0) return;
+      if (disposed || contextLost || container.clientWidth <= 0 || container.clientHeight <= 0) return;
       camera.aspect = container.clientWidth / container.clientHeight;
       if (rig) framePortrait(rig, camera, portrait);
       else camera.updateProjectionMatrix();
@@ -289,12 +285,12 @@ const VrmStageImpl: React.FC<VrmStageProps> = ({
       player?.dispose();
       rig?.dispose();
       renderer.dispose();
-      renderer.forceContextLoss?.();
+      if (!contextLost) renderer.forceContextLoss?.();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
       }
     };
-  }, [source, gazeRef, readInteraction, performanceTrack]);
+  }, [source, gazeRef, readInteraction, performanceTrack, contextRev]);
 
   return (
     <div className="stage-wrap" data-format={source?.format ?? "loading"}>

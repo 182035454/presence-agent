@@ -6,11 +6,12 @@ from pathlib import Path
 import re
 import sqlite3
 import time
+from typing import Iterator
 from uuid import uuid4
 
 from .facts import (
-    RecallRules, budget_values, extract_private_fact_ops, fact_value, filter_recalled_claims,
-    opposite_preference_slot, recall_fragments, same_value, topic_query_slots,
+    BUDGET_OWNER_NAME_SLOTS, RecallRules, budget_values, extract_private_fact_ops, fact_value, filter_recalled_claims,
+    historical_fact_claims, opposite_preference_slot, recall_fragments, same_value, topic_query_slots,
 )
 from .legacy_facts import FACT_VERSION, PRIVATE, Origin, migrate_private_rows
 
@@ -287,12 +288,18 @@ class DomainMemoryStore:
             if row is None or same_value(op[1], op[2], row["content"]):
                 return op[1], row
             return None
-        rows = self._conn.execute("SELECT * FROM memories WHERE source_type=? AND status='active'", (PRIVATE,))
-        matches = (r for r in rows if op[1] in (r["content"], fact_value(r["slot_key"], r["content"])))
+        matches = self._forget_entity_matches(op[1])
         first = next(matches, None)
         if first is not None and next(matches, None) is None:
             return first["slot_key"], first
         return None
+
+    def _forget_entity_matches(self, entity: str) -> Iterator[sqlite3.Row]:
+        rows = self._conn.execute("SELECT * FROM memories WHERE source_type=? AND status='active'", (PRIVATE,))
+        return (r for r in rows if entity in (r["content"], fact_value(r["slot_key"], r["content"])))
+
+    def has_structured_forget_entity(self, entity: str) -> bool:
+        return any(r["slot_key"] for r in self._forget_entity_matches(entity))
 
     def has_private_revoke(self, event_id: str) -> bool:
         return self._conn.execute("""
@@ -300,38 +307,39 @@ class DomainMemoryStore:
             AND action='revoke' AND event_id=? LIMIT 1
         """, (event_id,)).fetchone() is not None
 
-    def forget_targets_exist(self, ops: list[tuple]) -> bool:
-        """Check whether at least one forget op matches an active memory, summary, or stored turn."""
-        if not ops:
-            return False
+    def forget_target_exists(self, op: tuple) -> bool:
+        """Require a matching assertion in an active slot, summary, or stored turn."""
+        kind = op[0]
+        value = None
+        if kind == "supersede":
+            slot = op[1]
+            if self._conn.execute(
+                "SELECT 1 FROM memories WHERE source_type=? AND slot_key=? AND status='active' LIMIT 1",
+                (PRIVATE, slot),
+            ).fetchone() is not None:
+                return True
+        else:
+            target = self._private_forget_target(op)
+            if target is None:
+                return False
+            slot, row = target
+            if row is not None:
+                return True
+            value = op[2]
+        owner_names = self.budget_owner_names()
+
+        def matches(text: str) -> bool:
+            return any(
+                slot == claim_slot and (value is None or same_value(slot, value, claim))
+                for claim_slot, claim in historical_fact_claims(text, owner_names)
+            )
+
         summary_text, _ = self.latest_summary()
-        for op in ops:
-            kind = op[0]
-            if kind == "supersede":
-                slot = op[1]
-                row = self._conn.execute(
-                    "SELECT 1 FROM memories WHERE source_type=? AND slot_key=? AND status='active' LIMIT 1",
-                    (PRIVATE, slot),
-                ).fetchone()
-                if row is not None:
-                    return True
-                # Check if slot value appears in summary or prior private turns
-                tail = slot.split(":")[-1]
-                if tail and (tail in summary_text):
-                    return True
-            elif kind in ("forget_value", "forget_entity"):
-                target = self._private_forget_target(op)
-                if target is not None and target[1] is not None:
-                    return True
-                if kind == "forget_value" and op[2]:
-                    needle = str(op[2])
-                    if needle in summary_text:
-                        return True
-                    if self._conn.execute(
-                        "SELECT 1 FROM turns WHERE text LIKE ? LIMIT 1",
-                        (f"%{needle}%",),
-                    ).fetchone() is not None:
-                        return True
+        if matches(summary_text):
+            return True
+        for row in self._conn.execute("SELECT text FROM turns"):
+            if matches(row[0]):
+                return True
         return False
 
     def list_private_memories(self) -> list[dict[str, str]]:
@@ -451,8 +459,8 @@ class DomainMemoryStore:
         # A previous name can still prefix a claim in an old private summary.
         rows = self._conn.execute("""
             SELECT DISTINCT slot_key,content FROM memories WHERE source_type=? AND slot_key IN
-            ('pref:identity:name','pref:identity:nickname','pref:identity:roommate:name','pref:identity:roommate:nickname')
-        """, (PRIVATE,))
+            (?,?,?,?)
+        """, (PRIVATE, *BUDGET_OWNER_NAME_SLOTS))
         return tuple(sorted({name for slot, content in rows if (name := fact_value(slot, content))}, key=len, reverse=True))
 
     def _recall_rules(self) -> RecallRules:

@@ -1,9 +1,11 @@
 import { LipSyncEngine, type MouthFrame } from "./lipSyncEngine.ts";
 import { PlaybackEcho } from "./playbackEcho.ts";
+import { StreamingResampler } from "./streamingResampler.ts";
 
 const SAMPLE_RATE = 24000;
 const FADE_SECONDS = 0.02;
 const CONVERSATIONAL_FADE_SECONDS = 0.095;
+const JITTER_BUFFER_SECONDS = 0.045;
 
 export interface PlaybackAckPayload {
   mode_epoch: number;
@@ -14,18 +16,21 @@ export interface PlaybackAckPayload {
 
 interface ActiveSource {
   node: AudioBufferSourceNode;
-  gain: GainNode;
   segmentId: number;
-  turnId: number;
-  epoch: number;
   endTime: number;
 }
+
+type WorkletOutput = { node: AudioWorkletNode; queued: number };
 
 export class PcmPlayer {
   private ctx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
   private mediaDest: MediaStreamAudioDestinationNode | null = null;
   private audioEl: HTMLAudioElement | null = null;
+  private elementPlaying = false;
+  private elementPlayPending = false;
+  private audioBlocked?: boolean;
+  private outputQueue: Array<() => void> = [];
   private echo: { node: AnalyserNode; mute: GainNode; window: Float32Array<ArrayBuffer>; matcher: PlaybackEcho } | null = null;
   private analyserData: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(256));
   private turnGain: GainNode | null = null;
@@ -35,7 +40,9 @@ export class PcmPlayer {
   private activeSources: ActiveSource[] = [];
   private nextStartTime = 0;
   private firstStartTime = Infinity;
-  private resampleState: { srcRate: number; dstRate: number; phase: number; prev: number; hasPrev: boolean } | null = null;
+  private resampling?: { segmentId: number; stream: StreamingResampler };
+  private playbackPath: "loading" | "worklet" | "buffer" = "buffer";
+  private worklet?: WorkletOutput;
   private retiring = new Set<{ epoch: number; silence: () => void }>();
   private mouthRelease?: { frame: MouthFrame; at: number; epoch: number };
 
@@ -49,7 +56,7 @@ export class PcmPlayer {
   private completedSegments = new Set<number>();
   private startedSegments = new Set<string>();
   private pendingStartTimers = new Set<number>();
-  private scheduledStarts: Array<{ epoch: number; turnId: number; segmentId: number; startTime: number; fire: () => void }> = [];
+  private scheduledStarts: Array<{ epoch: number; turnId: number; startTime: number; fire: () => void }> = [];
   private deferredStarts: Array<() => void> = [];
   private onAck?: (payload: PlaybackAckPayload) => void;
   private onSegmentStart?: (epoch: number, turnId: number, segmentId: number, startTime: number) => void;
@@ -78,55 +85,89 @@ export class PcmPlayer {
     this.startedSegments.clear();
     this.phrases.clear();
     this.deferredStarts = [];
+    this.outputQueue = [];
   }
 
   private flushDueStarts(nowTime: number): void {
-    if (!this.scheduledStarts.length) return;
+    if (!this.outputIsRunning() || !this.scheduledStarts.length) return;
     const remaining: typeof this.scheduledStarts = [];
     for (const item of this.scheduledStarts) {
       if (item.epoch !== this.acceptedEpoch || item.turnId !== this.activeTurnId) continue;
-      if (item.startTime <= nowTime + 0.015) item.fire();
+      if (item.startTime <= nowTime + 1e-7) item.fire();
       else remaining.push(item);
     }
     this.scheduledStarts = remaining;
   }
 
-  private resampleContinuous(
-    input: Float32Array<ArrayBuffer>,
-    srcRate: number,
-    dstRate: number,
-    discontinuous: boolean
-  ): Float32Array<ArrayBuffer> {
-    if (srcRate === dstRate || !(dstRate > 0) || !input.length) return input;
-    if (discontinuous || !this.resampleState || this.resampleState.srcRate !== srcRate || this.resampleState.dstRate !== dstRate) {
-      this.resampleState = { srcRate, dstRate, phase: 0, prev: input[0], hasPrev: false };
-    }
-    const st = this.resampleState;
-    const step = srcRate / dstRate;
-    const maxOut = Math.ceil((input.length + 2) / step) + 2;
-    const out = new Float32Array(new ArrayBuffer(maxOut * 4));
-    let n = 0;
-    let pos = st.phase;
-    while (pos < input.length - 1e-9 && n < maxOut) {
-      if (pos < 0) {
-        const frac = pos + 1;
-        out[n++] = st.prev + (input[0] - st.prev) * frac;
-      } else {
-        const idx = Math.floor(pos);
-        const frac = pos - idx;
-        const a = input[idx];
-        const b = idx + 1 < input.length ? input[idx + 1] : a;
-        out[n++] = a + (b - a) * frac;
-      }
-      pos += step;
-    }
-    st.prev = input[input.length - 1];
-    st.hasPrev = true;
-    st.phase = pos - input.length;
-    return n === out.length ? out : out.subarray(0, n);
+  private outputIsRunning(): boolean {
+    return this.ctx?.state === "running" && (!this.audioEl || (this.elementPlaying && !this.audioEl.paused));
   }
 
-  private ensureContext(): AudioContext {
+  private reportBlocked(blocked: boolean): void {
+    if (this.audioBlocked === blocked) return;
+    this.audioBlocked = blocked;
+    this.onAudioBlocked?.(blocked);
+  }
+
+  private canSchedule(): boolean {
+    return this.playbackPath !== "loading" && (!this.audioEl || this.outputIsRunning());
+  }
+
+  private releaseOutput(ctx: AudioContext): void {
+    if (this.ctx !== ctx) return;
+    if (this.outputIsRunning()) this.reportBlocked(false);
+    if (this.canSchedule()) {
+      for (const run of this.outputQueue.splice(0)) run();
+    }
+    if (this.outputIsRunning()) {
+      for (const run of this.deferredStarts.splice(0)) run();
+    }
+  }
+
+  private activateOutput(ctx: AudioContext): void {
+    const el = this.audioEl;
+    if (el && (!this.elementPlaying || el.paused) && !this.elementPlayPending) {
+      this.elementPlayPending = true;
+      const play = async () => el.play();
+      void play().then(() => {
+        if (this.audioEl !== el) return;
+        this.elementPlaying = true;
+        this.elementPlayPending = false;
+        this.releaseOutput(ctx);
+      }, () => {
+        if (this.audioEl !== el) return;
+        this.elementPlaying = false;
+        this.elementPlayPending = false;
+        this.reportBlocked(true);
+      });
+    }
+    if (ctx.state === "suspended") {
+      this.reportBlocked(true);
+      void ctx.resume().then(() => this.releaseOutput(ctx), () => {
+        if (this.ctx === ctx && !this.outputIsRunning()) this.reportBlocked(true);
+      });
+    } else {
+      this.releaseOutput(ctx);
+    }
+  }
+
+  private loadWorklet(ctx: AudioContext): void {
+    if (typeof AudioWorkletNode !== "function" || !ctx.audioWorklet) return;
+    this.playbackPath = "loading";
+    const loaded = (path: "worklet" | "buffer") => {
+      if (this.ctx !== ctx) return;
+      this.playbackPath = path;
+      this.releaseOutput(ctx);
+    };
+    try {
+      void ctx.audioWorklet.addModule(new URL("./pcmPlayback.worklet.js?no-inline", import.meta.url))
+        .then(() => loaded("worklet"), () => loaded("buffer"));
+    } catch {
+      loaded("buffer");
+    }
+  }
+
+  private ensureContext(retry = false): AudioContext {
     if (!this.ctx) {
       this.ctx = new AudioContext();
       this.analyser = this.ctx.createAnalyser();
@@ -145,7 +186,6 @@ export class PcmPlayer {
           this.analyser.connect(dest);
           this.mediaDest = dest;
           this.audioEl = el;
-          void el.play().catch(() => {});
           routedViaElement = true;
         } catch {
           this.mediaDest = null;
@@ -167,23 +207,10 @@ export class PcmPlayer {
         mute.connect(this.ctx.destination);
         this.echo = { node, mute, window: new Float32Array(node.fftSize), matcher: new PlaybackEcho() };
       }
-    }
-    if (this.audioEl?.paused) {
-      void this.audioEl.play().catch(() => {});
-    }
-    if (this.ctx.state === "suspended") {
-      this.onAudioBlocked?.(true);
-      void this.ctx.resume().then(() => {
-        if (this.ctx?.state === "running") {
-          this.onAudioBlocked?.(false);
-          const pending = this.deferredStarts.splice(0);
-          for (const run of pending) run();
-        }
-      }).catch(() => {
-        this.onAudioBlocked?.(true);
-      });
-    } else if (this.ctx.state === "running") {
-      this.onAudioBlocked?.(false);
+      this.loadWorklet(this.ctx);
+      this.activateOutput(this.ctx);
+    } else if (retry) {
+      this.activateOutput(this.ctx);
     }
     return this.ctx;
   }
@@ -236,141 +263,176 @@ export class PcmPlayer {
       return false;
     }
     const ctx = this.ensureContext();
-    const gain = this.turnGain ?? this.createFreshTurnGain(ctx);
-
     const raw = atob(pcmB64);
     const sampleCount = Math.floor(raw.length / 2);
     if (sampleCount === 0) return false;
+    const rate = Number.isSafeInteger(sampleRate) && sampleRate > 0 ? sampleRate : SAMPLE_RATE;
+    const target = ctx.sampleRate > 0 ? ctx.sampleRate : rate;
+    const enqueue = () => {
+      if (epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) return;
+      const input = new Float32Array(sampleCount);
+      for (let i = 0; i < sampleCount; i++) {
+        const sample = raw.charCodeAt(i * 2) | raw.charCodeAt(i * 2 + 1) << 8;
+        input[i] = (sample < 0x8000 ? sample : sample - 0x10000) / 32768;
+      }
+      let stream = this.resampling?.stream;
+      if (!stream || this.resampling?.segmentId !== segmentId || stream.sourceRate !== rate || stream.targetRate !== target) {
+        this.flushResampler(ctx, epoch, turnId);
+        stream = new StreamingResampler(rate, target);
+        this.resampling = { segmentId, stream };
+      }
+      this.queueSamples(ctx, epoch, turnId, segmentId, stream.push(input), target);
+    };
+    if (this.canSchedule()) enqueue();
+    else this.outputQueue.push(enqueue);
+    return true;
+  }
 
-    const pcm = new Int16Array(sampleCount);
-    const floatData = new Float32Array(sampleCount);
-    for (let i = 0; i < sampleCount; i++) {
-      const lo = raw.charCodeAt(i * 2);
-      const hi = raw.charCodeAt(i * 2 + 1);
-      let val = (hi << 8) | lo;
-      if (val >= 0x8000) val -= 0x10000;
-      pcm[i] = val;
-      floatData[i] = val / 32768;
+  private flushResampler(ctx: AudioContext, epoch: number, turnId: number) {
+    const resampling = this.resampling;
+    this.resampling = undefined;
+    if (resampling && this.nextStartTime > ctx.currentTime) {
+      this.queueSamples(ctx, epoch, turnId, resampling.segmentId, resampling.stream.end(), resampling.stream.targetRate);
     }
+  }
 
-    const rate = sampleRate > 0 ? sampleRate : SAMPLE_RATE;
-    const targetRate = ctx.sampleRate > 0 ? ctx.sampleRate : rate;
-    const hadGap = this.nextStartTime > 0 && ctx.currentTime + 0.015 > this.nextStartTime + 0.002;
-    const startSample = Math.ceil(Math.max(ctx.currentTime + 0.015, this.nextStartTime) * rate - 1e-7);
-    const startTime = startSample / rate;
+  private getWorklet(ctx: AudioContext, gain: GainNode, epoch: number, turnId: number): WorkletOutput | undefined {
+    if (this.playbackPath !== "worklet") return;
+    if (this.worklet) return this.worklet;
+    try {
+      const node = new AudioWorkletNode(ctx, "presence-pcm", { numberOfInputs: 0, outputChannelCount: [1] });
+      const output = { node, queued: 0 };
+      node.port.onmessage = ({ data }) => {
+        if (this.worklet !== output || epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) return;
+        if (data.type === "block-played") output.queued--;
+        else if (data.type === "segment-started") {
+          this.onSegmentStart?.(epoch, turnId, data.segmentId, data.frame / ctx.sampleRate);
+        } else if (data.type === "segment-ended") {
+          this.acknowledge(epoch, turnId, data.segmentId);
+        }
+      };
+      node.connect(gain);
+      this.worklet = output;
+      return output;
+    } catch {
+      this.playbackPath = "buffer";
+      return undefined;
+    }
+  }
 
-    // Continuous stateful resampling to hardware AudioContext sampleRate eliminates
-    // per-chunk Web Audio resampler resets and 44.1kHz/32kHz seam clicks.
-    const playbackRate = targetRate !== rate ? targetRate : rate;
-    const rendered = targetRate !== rate
-      ? this.resampleContinuous(floatData, rate, targetRate, hadGap || this.activeSources.length === 0)
-      : floatData;
-    if (hadGap && rendered.length > 0) {
-      // Smooth 2.5 ms micro fade-in after an underrun gap avoids hard zero-step pops.
-      const fadeSamples = Math.min(rendered.length, Math.max(8, Math.round(playbackRate * 0.0025)));
+  private queueSamples(
+    ctx: AudioContext, epoch: number, turnId: number, segmentId: number,
+    rendered: Float32Array<ArrayBuffer>, targetRate: number,
+  ): void {
+    if (!rendered.length) return;
+    const gain = this.turnGain ?? this.createFreshTurnGain(ctx);
+    const output = this.getWorklet(ctx, gain, epoch, turnId);
+    const hadGap = this.nextStartTime > 0 && ctx.currentTime >= this.nextStartTime;
+    const next = !this.nextStartTime || hadGap ? ctx.currentTime + JITTER_BUFFER_SECONDS : this.nextStartTime;
+    const startSample = Math.ceil(next * targetRate - 1e-7);
+    const startTime = startSample / targetRate;
+    const endTime = (startSample + rendered.length) / targetRate;
+    this.nextStartTime = endTime;
+    this.segmentEndTimes.set(segmentId, endTime);
+    this.firstStartTime = Math.min(this.firstStartTime, startTime);
+
+    if (!output && hadGap) {
+      const fadeSamples = Math.min(rendered.length, Math.max(1, Math.round(targetRate * 0.0025)));
       for (let i = 0; i < fadeSamples; i++) {
         rendered[i] *= 0.5 - 0.5 * Math.cos(Math.PI * (i + 1) / fadeSamples);
       }
     }
-    const buffer = ctx.createBuffer(1, Math.max(1, rendered.length), playbackRate);
-    buffer.copyToChannel(rendered.length ? rendered : floatData.subarray(0, 1), 0);
+    const text = this.phrases.get(segmentId);
+    this.phrases.delete(segmentId);
+    if (targetRate >= 8000 && targetRate <= 96000) {
+      const pcm = Int16Array.from(rendered, sample => Math.round(sample * 32768));
+      this.lips.push({ epoch, turnId, sampleRate: targetRate, startSample, pcm,
+        phrase: text ? { text, durationSec: Math.max(0.2, Array.from(text).length / 5) } : undefined });
+    }
+    if (output) {
+      output.queued++;
+      const samples = rendered.byteLength === rendered.buffer.byteLength ? rendered : rendered.slice();
+      output.node.port.postMessage({ type: "pcm", samples, startFrame: startSample, segmentId }, [samples.buffer]);
+      return;
+    }
 
+    const buffer = ctx.createBuffer(1, rendered.length, targetRate);
+    buffer.copyToChannel(rendered, 0);
     const source = ctx.createBufferSource();
     source.buffer = buffer;
     source.connect(gain);
-
-    this.firstStartTime = Math.min(this.firstStartTime, startTime);
-    const text = this.phrases.get(segmentId);
-    this.phrases.delete(segmentId);
-    if (rate >= 8000 && rate <= 96000) {
-      this.lips.push({ epoch, turnId, sampleRate: rate, startSample, pcm,
-        phrase: text ? { text, durationSec: Math.max(0.2, Array.from(text).length / 5) } : undefined });
-    }
-    const endTime = startTime + buffer.duration;
-    this.nextStartTime = endTime;
-    this.segmentEndTimes.set(segmentId, endTime);
-
-    const segKey = `${epoch}:${turnId}:${segmentId}`;
-    if (!this.startedSegments.has(segKey)) {
-      this.startedSegments.add(segKey);
-      let emitted = false;
-      const emitStart = () => {
-        if (emitted || epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) return;
-        emitted = true;
-        this.onSegmentStart?.(epoch, turnId, segmentId, startTime);
-      };
-      const scheduleStart = () => {
-        if (emitted || epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) return;
-        const delayMs = Math.max(0, Math.round((startTime - ctx.currentTime) * 1000));
-        if (delayMs <= 20) {
-          emitStart();
-        } else {
-          this.scheduledStarts.push({ epoch, turnId, segmentId, startTime, fire: emitStart });
-          const timerId = globalThis.setTimeout(() => {
-            this.pendingStartTimers.delete(timerId as unknown as number);
-            emitStart();
-          }, delayMs) as unknown as number;
-          this.pendingStartTimers.add(timerId);
-        }
-      };
-      // Do not falsely show subtitles as "speaking" while AudioContext is suspended
-      if (ctx.state === "running") {
-        scheduleStart();
-      } else {
-        this.deferredStarts.push(scheduleStart);
-      }
-    }
-
-    const entry: ActiveSource = {
-      node: source,
-      gain,
-      segmentId,
-      turnId,
-      epoch,
-      endTime,
-    };
+    const entry = { node: source, segmentId, endTime };
     this.activeSources.push(entry);
-
-    source.onended = () => {
-      this.activeSources = this.activeSources.filter((s) => s !== entry);
-    };
+    source.onended = () => { this.activeSources = this.activeSources.filter(s => s !== entry); };
+    this.armFallbackStart(ctx, epoch, turnId, segmentId, startTime);
     source.start(startTime);
-    return true;
+  }
+
+  private armFallbackStart(ctx: AudioContext, epoch: number, turnId: number, segmentId: number, startTime: number) {
+    const segKey = `${epoch}:${turnId}:${segmentId}`;
+    if (this.startedSegments.has(segKey)) return;
+    this.startedSegments.add(segKey);
+    let emitted = false;
+    const current = () => !emitted && epoch === this.acceptedEpoch && turnId === this.activeTurnId;
+    const fire = () => {
+      if (!current() || !this.outputIsRunning()) return;
+      emitted = true;
+      this.onSegmentStart?.(epoch, turnId, segmentId, startTime);
+    };
+    const schedule = () => {
+      if (!current()) return;
+      if (!this.outputIsRunning()) {
+        this.deferredStarts.push(schedule);
+      } else if (ctx.currentTime >= startTime) {
+        fire();
+      } else {
+        const clock = ctx.currentTime;
+        const delay = Math.max(1, Math.ceil((startTime - clock) * 1000));
+        const id = globalThis.setTimeout(() => {
+          this.pendingStartTimers.delete(id);
+          if (ctx.currentTime > clock || !this.outputIsRunning()) schedule();
+        }, delay);
+        this.pendingStartTimers.add(id);
+      }
+    };
+    this.scheduledStarts.push({ epoch, turnId, startTime, fire });
+    schedule();
+  }
+
+  private acknowledge(epoch: number, turnId: number, segmentId: number): void {
+    if (epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) return;
+    const key = `${epoch}:${turnId}:${segmentId}`;
+    if (this.ackedSegments.has(key)) return;
+    this.ackedSegments.add(key);
+    this.completedSegments.add(segmentId);
+    while (this.completedSegments.has(this.lastFullSegmentId + 1)) this.lastFullSegmentId++;
+    this.onAck?.({ mode_epoch: epoch, turn_id: turnId, segment_id: segmentId, status: "spoken" });
   }
 
   public markSegmentEnd(epoch: number, turnId: number, segmentId: number): void {
     if (epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) return;
     const ctx = this.ctx;
-    const endTime = this.segmentEndTimes.get(segmentId);
-    if (!ctx || endTime === undefined) return;
-    if (endTime === this.nextStartTime) this.lips.endSegment(epoch, turnId);
-
-    const acknowledge = () => {
+    if (!ctx) return;
+    const end = () => {
       if (epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) return;
-      // Ensure short-phrase onSegmentStart always fires before its ended ack removes the segment.
-      this.flushDueStarts(endTime);
-      const key = `${epoch}:${turnId}:${segmentId}`;
-      if (this.ackedSegments.has(key)) return;
-      this.ackedSegments.add(key);
-      this.completedSegments.add(segmentId);
-      while (this.completedSegments.has(this.lastFullSegmentId + 1)) {
-        this.lastFullSegmentId += 1;
+      if (this.resampling?.segmentId === segmentId) this.flushResampler(ctx, epoch, turnId);
+      const endTime = this.segmentEndTimes.get(segmentId);
+      if (endTime === undefined) return;
+      if (endTime === this.nextStartTime) this.lips.endSegment(epoch, turnId);
+      if (this.worklet) {
+        this.worklet.node.port.postMessage({ type: "end", segmentId });
+        return;
       }
-      this.onAck?.({
-        mode_epoch: epoch,
-        turn_id: turnId,
-        segment_id: segmentId,
-        status: "spoken",
-      });
+      const last = this.activeSources.find(s => s.segmentId === segmentId && s.endTime === endTime);
+      const acknowledge = () => {
+        this.flushDueStarts(endTime);
+        this.acknowledge(epoch, turnId, segmentId);
+      };
+      if (last) last.node.addEventListener("ended", acknowledge, { once: true });
+      else acknowledge();
     };
-    const last = this.activeSources.find(
-      (source) => source.turnId === turnId && source.segmentId === segmentId && source.endTime === endTime
-    );
-    if (!last) {
-      acknowledge();
-      return;
-    }
-    last.node.addEventListener("ended", acknowledge, { once: true });
+    if (this.canSchedule()) end();
+    else this.outputQueue.push(end);
   }
 
   public stopTurn(turnId: number): void {
@@ -408,29 +470,53 @@ export class PcmPlayer {
     }
   }
 
+  private retireWorklet(output: WorkletOutput, gain: GainNode, ctx: AudioContext, epoch: number, seconds: number) {
+    const { node } = output;
+    const now = ctx.currentTime;
+    gain.gain.cancelScheduledValues(now);
+    // The render thread clears queued PCM and supplies the fade. The gain caps the
+    // deadline on the audio clock even if the port message arrives a quantum late.
+    gain.gain.setValueAtTime(0, now + seconds);
+    const tail = { epoch, silence: () => {
+      if (!this.retiring.delete(tail)) return;
+      globalThis.clearTimeout(timer);
+      node.port.onmessage = null;
+      node.port.close();
+      node.disconnect();
+      gain.disconnect();
+    } };
+    const timer = globalThis.setTimeout(tail.silence, Math.ceil(seconds * 1000) + 40);
+    this.retiring.add(tail);
+    node.port.onmessage = ({ data }) => { if (data.type === "retired") tail.silence(); };
+    node.port.postMessage({ type: "cut", frames: Math.round(seconds * ctx.sampleRate) });
+  }
+
   /** Retire the turn synchronously. Only its detached audio and visual release remain. */
   public stopActive(invalidateThroughTurnId?: number): void {
     const floor = Math.max(this.minAcceptedTurnId, this.activeTurnId, invalidateThroughTurnId ?? 0);
-    const gain = this.turnGain, sources = this.activeSources, ctx = this.ctx;
-    const canFade = ctx?.state === "running" && gain !== null && sources.length > 0;
+    const gain = this.turnGain, sources = this.activeSources, ctx = this.ctx, worklet = this.worklet;
+    const canFade = ctx !== null && this.outputIsRunning() && gain !== null && (sources.length > 0 || !!worklet);
     if (canFade) {
       this.mouthRelease = { frame: this.getRenderMouthFrame(), at: ctx.currentTime, epoch: this.acceptedEpoch };
     }
     this.turnGain = null;
+    this.worklet = undefined;
     this.activeSources = [];
     this.minAcceptedTurnId = floor;
     this.lips.cancel(this.acceptedEpoch, floor);
     this.activeTurnId = 0;
     this.nextStartTime = 0;
     this.firstStartTime = Infinity;
-    this.resampleState = null;
+    this.resampling = undefined;
     this.clearEchoReference();
     this.lastFullSegmentId = 0;
     this.completedSegments.clear();
     this.segmentEndTimes.clear();
     this.ackedSegments.clear();
     this.clearStartTimers();
-    if (canFade) {
+    if (worklet && gain && ctx) {
+      this.retireWorklet(worklet, gain, ctx, this.acceptedEpoch, canFade ? CONVERSATIONAL_FADE_SECONDS : 0);
+    } else if (canFade) {
       this.fadeRetiredGain(gain, sources, ctx.currentTime);
     } else {
       gain?.disconnect();
@@ -458,18 +544,25 @@ export class PcmPlayer {
     localCutMs: number;
   } {
     const t0 = performance.now();
-    this.lips.cancel(this.acceptedEpoch);
+    const dyingEpoch = this.acceptedEpoch;
+    this.lips.cancel(dyingEpoch);
     this.safetyRev += 1;
     this.acceptedEpoch += 1;
 
     const dyingGain = this.turnGain;
     const dyingSources = this.activeSources;
+    const dyingWorklet = this.worklet;
     this.turnGain = null;
     this.activeSources = [];
+    this.worklet = undefined;
     this.nextStartTime = 0;
-    this.resampleState = null;
+    this.firstStartTime = Infinity;
+    this.resampling = undefined;
+    this.clearStartTimers();
 
-    if (this.ctx && dyingGain) {
+    if (this.ctx && dyingGain && dyingWorklet) {
+      this.retireWorklet(dyingWorklet, dyingGain, this.ctx, dyingEpoch, FADE_SECONDS);
+    } else if (this.ctx && dyingGain) {
       const now = this.ctx.currentTime;
       dyingGain.gain.cancelScheduledValues(now);
       dyingGain.gain.setValueAtTime(dyingGain.gain.value, now);
@@ -492,7 +585,6 @@ export class PcmPlayer {
       }, 40);
     }
 
-    this.clearStartTimers();
     this.clearEchoReference();
     const lastFull = this.lastFullSegmentId;
     const cutTurnId = this.activeTurnId;
@@ -515,13 +607,15 @@ export class PcmPlayer {
   }
 
   public unlock(prime = false): void {
-    if (this.ctx?.state === "suspended" || (prime && !this.ctx && typeof AudioContext === "function")) {
-      this.ensureContext();
+    if (this.ctx?.state === "suspended" || (this.audioEl && (this.audioEl.paused || !this.elementPlaying))
+        || (prime && !this.ctx && typeof AudioContext === "function")) {
+      this.ensureContext(true);
     }
   }
 
   public dispose(): void {
     this.instantPrivacyCutoff();
+    for (const tail of this.retiring) tail.silence();
     if (this.echo) {
       try { this.analyser?.disconnect(this.echo.node); } catch { /* ignore */ }
       try { this.echo.node.disconnect(); } catch { /* ignore */ }
@@ -555,8 +649,9 @@ export class PcmPlayer {
 
   getMouthFrame(): MouthFrame {
     const rate = this.ctx?.sampleRate || SAMPLE_RATE;
-    if (this.ctx?.state === "running") this.flushDueStarts(this.ctx.currentTime);
-    const sample = this.ctx?.state === "running" ? Math.round(this.audibleTime * rate) : -1;
+    const playing = this.outputIsRunning();
+    if (playing && this.ctx) this.flushDueStarts(this.ctx.currentTime);
+    const sample = playing ? Math.round(this.audibleTime * rate) : -1;
     return this.lips.sampleAt(sample, rate);
   }
 
@@ -588,7 +683,7 @@ export class PcmPlayer {
   }
 
   get isPlaying(): boolean {
-    return this.ctx?.state === "running" && this.activeSources.length > 0;
+    return this.outputIsRunning() && (this.activeSources.length > 0 || (this.worklet?.queued ?? 0) > 0);
   }
 
   isPlaybackEcho(input: Float32Array): boolean {
@@ -618,7 +713,7 @@ export class PcmPlayer {
 
   /** Normalized post-gain audio amplitude [0..1] for mouth lip-sync */
   public getMouthAmplitude(): number {
-    if (!this.activeTurnId || !this.analyser || !this.ctx || this.ctx.state !== "running") return 0;
+    if (!this.activeTurnId || !this.analyser || !this.outputIsRunning()) return 0;
     this.analyser.getByteTimeDomainData(this.analyserData);
     let sumSq = 0;
     for (let i = 0; i < this.analyserData.length; i++) {

@@ -43,6 +43,9 @@ for (const durationMs of [5000, 1000]) {
       app.receive({ type: 'turn.done', ...turn }); // The server has finished sending. PCM is still playing locally.
     });
     assert.equal(output.starts.length, 1, 'the real player scheduled the replay audio');
+    await app.elapse(44);
+    assert.equal(app.stage().subtitle, '', 'PCM alone has not started during the prebuffer');
+    await app.elapse(2);
     assert.equal(app.stage().subtitle, text, 'the playback-start callback reached the App');
     const duringPlayback = () => ({
       observationsEnded: app.messages('obs.end').length, playerStops: output.stops.length,
@@ -50,7 +53,7 @@ for (const durationMs of [5000, 1000]) {
     });
     const uninterrupted = { observationsEnded: 0, playerStops: 0, turnInterrupts: 0, acks: 0 };
     if (durationMs > 3200) {
-      await app.elapse(3199);
+      await app.elapse(3199 - performance.now());
       assert.deepEqual(duringPlayback(), uninterrupted);
       await app.elapse(1);
       assert.deepEqual(duringPlayback(), uninterrupted, '3200 ms is in the middle of the replay');
@@ -189,6 +192,68 @@ test('manual shutter uses a fresh checked frame even without an object detection
   assert.equal(app.messages('privacy.cut').length, 1);
 });
 
+for (const [interrupt, playing] of [['Escape', false], ['button', false], ['Escape', true]]) {
+  test(`automatic observation can be cancelled via ${interrupt} ${playing ? 'during playback' : 'while vision is pending'}`, async t => {
+    const workerInputs = [];
+    const originalBitmap = Object.getOwnPropertyDescriptor(globalThis, 'createImageBitmap');
+    t.after(() => {
+      if (originalBitmap) Object.defineProperty(globalThis, 'createImageBitmap', originalBitmap);
+      else delete globalThis.createImageBitmap;
+    });
+    const output = playbackDevice();
+    const app = await mountApp(t, App, { ...output, install() {
+      globalThis.createImageBitmap = async () => ({ close() {} });
+      globalThis.Worker = class {
+        postMessage(input) {
+          if (input.init) { this.onmessage({ data: { ready: true } }); return; }
+          workerInputs.push(input);
+          const box = { originX: 215, originY: 100, width: 60, height: 65 };
+          this.onmessage({ data: { time: input.time, epoch: input.epoch,
+            hits: [{ label: 'cup', box, cropB64: 'UEhPVE8=' }] } });
+        }
+        terminate() {}
+      };
+    } });
+    await enrollOwner(app);
+    for (let i = 0; i < 26; i++) await app.frame([owner]);
+    const [begin] = app.messages('obs.begin');
+    assert.ok(begin && !begin.manual && workerInputs.length >= 4);
+    assert.equal(workerInputs[0].needCrop, false, 'first detection does not yet need a JPEG');
+    assert.ok(workerInputs.some(input => input.needCrop === true), 'request a JPEG near observation start');
+    for (let i = 0; i < 10; i++) await app.frame([owner]);
+    assert.equal(workerInputs.at(-1).needCrop, false, 'tracking an active observation does not keep asking for JPEGs');
+    assert.equal(app.messages('obs.frame')[0]?.obs_id, begin.obs_id);
+    assert.deepEqual(app.messages('obs.end'), []);
+    const candidate = { type: 'obs.candidate', obs_id: begin.obs_id, mode_epoch: 1, summary: '杯子' };
+    if (playing) {
+      await act(() => app.receive(candidate));
+      assert.equal(app.messages('obs.accept').length, 1);
+      const scope = { mode: 'private', mode_epoch: 1, turn_id: 1, segment_id: 1, obs_id: begin.obs_id };
+      await act(() => {
+        app.receive({ type: 'segment.begin', ...scope, text: '我看到了。' });
+        app.receive({ type: 'audio.chunk', ...scope, pcm_b64: Buffer.alloc(48000).toString('base64') });
+        app.receive({ type: 'segment.end', ...scope });
+      });
+      await app.elapse(60);
+      assert.equal(app.stage().subtitle, '我看到了。');
+    }
+    if (interrupt === 'Escape') {
+      await act(() => window.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' })));
+    } else {
+      await act(() => app.props(node => node.type === 'button' && node.props.title === 'Esc', 'the interrupt button').onClick());
+    }
+    assert.deepEqual(app.messages('obs.end'), [{ type: 'obs.end', obs_id: begin.obs_id, mode_epoch: 1 }]);
+    await act(() => app.receive(candidate));
+    assert.equal(app.messages('obs.accept').length, playing ? 1 : 0, 'an old candidate cannot restart the cancelled observation');
+    if (playing) {
+      assert.equal(output.stops.length, 1);
+      assert.equal(app.stage().subtitle, '');
+      await app.elapse(1000);
+      assert.deepEqual(app.messages('playback.ack'), []);
+    }
+  });
+}
+
 test('the camera cuts once and looks at the larger visitor, in either detection order', async t => {
   const app = await mountApp(t, App);
   await enrollOwner(app);
@@ -288,7 +353,7 @@ test('slow detector initialization allows private mode until a ready camera miss
   await camera.elapse(CAMERA_STALE_MS - 1);
   const withinReadyWindow = cuts.splice(0);
   await camera.elapse(501); // Include the first watchdog poll after the freshness window.
-  assert.equal(camera.current().state.lastValidFrameAt, 0);
+  assert.equal(camera.current().frameRef.current.lastValidFrameAt, 0);
   const afterReadyDeadline = cuts.splice(0);
   await camera.elapse(CAMERA_STALE_MS + 500);
   assert.deepEqual({ whileLoading, withinReadyWindow, afterReadyDeadline, later: cuts },
@@ -306,22 +371,40 @@ test('useFacePresence preserves primary coordinates and excludes lost or unlocke
   camera.current().videoRef.current = camera.video;
   await act(async () => camera.current().startCamera());
   for (let i = 0; i < 6; i++) await camera.frame([owner]);
-  const solo = camera.current().state;
+  const evidence = () => ({ ...camera.current().state, lastValidFrameAt: camera.current().frameRef.current.lastValidFrameAt });
+  const solo = evidence();
   assert.equal(solo.primaryLocked, true);
   assert.equal(solo.primaryLost, false);
   assert.equal(isFreshSingleFace(solo), true);
   assert.equal(isFreshSingleFace({ ...solo, primaryLost: true }), false);
   assert.equal(isFreshSingleFace({ ...solo, primaryLocked: false }), false);
   await camera.frame([visitor, owner]);
-  assert.equal(camera.current().state.primaryX, 0.5);
-  assert.equal(camera.current().state.bystanderX, -0.5);
+  assert.equal(camera.current().frameRef.current.primaryX, 0.5);
+  assert.equal(camera.current().frameRef.current.bystanderX, -0.5);
   await camera.frame([visitor]);
-  const lost = camera.current().state;
+  const lost = evidence();
   assert.equal(lost.faceCount, 1);
   assert.equal(lost.primaryLost, true);
   assert.equal(lost.consecutiveSingleFace, 0);
   assert.equal(isFreshSingleFace(lost), false);
   assert.deepEqual(cuts, [-0.5], 'only one cut while the same private epoch is pending');
+});
+
+test('fifteen live owner frames update avatar gaze immediately with only occasional App renders', async t => {
+  const app = await mountApp(t, App);
+  await enrollOwner(app);
+  let rendered = app.current(), renders = 0;
+  const gaze = app.stage().gazeRef;
+  for (let i = 1; i <= 15; i++) {
+    await app.frame([{ ...owner, originX: owner.originX + i * 2 }]);
+    const raw = -(2 * (owner.originX + i * 2 + owner.width / 2) / 640 - 1);
+    assert.equal(gaze.current.x, Number(raw.toFixed(3)), 'latest gaze is available before the next render');
+    if (rendered !== app.current()) {
+      rendered = app.current();
+      renders++;
+    }
+  }
+  assert.ok(renders <= 4, `live coordinates caused ${renders} App renders in 15 frames`);
 });
 
 const seed = '第一条消息';
@@ -330,14 +413,88 @@ const holdButton = app => app.props(node => node.type === 'button'
   && node.props.className === 'hold-speech', 'the hold-to-talk button');
 const texts = app => app.messages('user.message').map(message => message.text);
 
-async function pendingTurn(app, { mode = 'private', epoch = 1, turn = turnId, text = seed } = {}) {
+async function sendChat(app, text, epoch = 1) {
   const input = app.props(node => node.type === 'input' && 'value' in node.props, 'the text field');
   await act(() => input.onChange({ target: { value: text } }));
   await act(() => app.props(node => node.type === 'form', 'the chat form').onSubmit({ preventDefault() {} }));
-  assert.deepEqual(app.messages('user.message').at(-1), { type: 'user.message', text, mode_epoch: epoch });
-  await act(() => app.receive({ type: 'turn.stage', stage: 'synthesizing', mode, mode_epoch: epoch, turn_id: turn }));
+  const { client_req_id, ...message } = app.messages('user.message').at(-1);
+  assert.deepEqual(message, { type: 'user.message', text, mode_epoch: epoch });
+  assert.match(client_req_id, /^[a-f0-9-]{36}$/);
+  return client_req_id;
+}
+
+async function pendingTurn(app, { mode = 'private', epoch = 1, turn = turnId, text = seed } = {}) {
+  const client_req_id = await sendChat(app, text, epoch);
+  await act(() => app.receive({ type: 'turn.stage', stage: 'synthesizing', mode, mode_epoch: epoch, turn_id: turn, client_req_id }));
   assert.equal(app.stage().waitingForSpeech, true, 'there is a real, interruptible pending turn');
 }
+
+for (const lateReply of [false, true]) {
+  test(`Esc cancels only its own request when the next reply arrives in 500 ms (old reply: ${lateReply})`, async t => {
+    const output = playbackDevice();
+    const app = await mountApp(t, App, output);
+    const first = await sendChat(app, '旧请求');
+    await act(() => window.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' })));
+    assert.deepEqual(app.messages('turn.interrupt'), []);
+    await app.elapse(500);
+    const second = await sendChat(app, '新请求');
+    assert.notEqual(second, first);
+    const tag = { mode: 'private', mode_epoch: 1 };
+    if (lateReply) {
+      const old = { ...tag, turn_id: 5, client_req_id: first };
+      await act(() => app.receive({ type: 'turn.stage', stage: 'synthesizing', ...old }));
+      assert.deepEqual(app.messages('turn.interrupt'), [{ type: 'turn.interrupt', mode_epoch: 1, turn_id: 5 }]);
+      await act(() => {
+        app.receive({ type: 'segment.text', ...old, segment_id: 1, text: '旧回复不显示。' });
+        app.receive({ type: 'turn.interrupted', mode_epoch: 1, turn_id: 5 });
+      });
+      assert.doesNotMatch(renderedText(app.current()), /旧回复不显示/u);
+    }
+    const scope = { ...tag, turn_id: 6, client_req_id: second };
+    await act(() => {
+      app.receive({ type: 'mode.state', ...tag, turn_id: 6, is_controller: true, provider_mode: 'replay' });
+      app.receive({ type: 'turn.stage', ...scope, stage: 'synthesizing' });
+    });
+    assert.equal(app.stage().waitingForSpeech, true);
+    assert.match(app.stage().subtitle, /语音准备中/u);
+    await act(() => {
+      const segment = { ...scope, segment_id: 1 };
+      app.receive({ type: 'segment.text', ...segment, text: '新回复。' });
+      app.receive({ type: 'segment.begin', ...segment, text: '新回复。' });
+      app.receive({ type: 'audio.chunk', ...segment, pcm_b64: Buffer.alloc(24000).toString('base64') });
+      app.receive({ type: 'segment.end', ...segment });
+    });
+    await app.elapse(100);
+    assert.equal(output.starts.length, 1);
+    assert.equal(app.stage().waitingForSpeech, false);
+    assert.deepEqual(app.messages('turn.interrupt').map(m => m.turn_id), lateReply ? [5] : []);
+    assert.match(renderedText(app.current()), /新回复。/u);
+  });
+}
+
+test('a chat error after partial audio retires the player and stage without a turn.done', async t => {
+  const output = playbackDevice();
+  const app = await mountApp(t, App, output);
+  const client_req_id = await sendChat(app, '聊聊今天');
+  const scope = { mode: 'private', mode_epoch: 1, turn_id: 1, client_req_id };
+  const segment = { ...scope, segment_id: 1, text: '已经传出的回复。' };
+  await act(() => {
+    app.receive({ type: 'turn.stage', ...scope, stage: 'synthesizing' });
+    app.receive({ type: 'segment.text', ...segment });
+    app.receive({ type: 'segment.begin', ...segment });
+    app.receive({ type: 'audio.chunk', ...segment, pcm_b64: Buffer.alloc(48000).toString('base64') });
+  });
+  await app.elapse(60);
+  assert.equal(app.stage().subtitle, segment.text);
+  await act(() => app.receive({ type: 'turn.error', ...scope, source: 'chat' }));
+  assert.equal(output.stops.length, 1);
+  assert.equal(app.stage().readInteraction().mouth.energy, 0);
+  assert.equal(app.stage().waitingForSpeech, false);
+  await app.elapse(800);
+  assert.equal(app.stage().subtitle, '');
+  assert.match(renderedText(app.current()), /已经传出的回复/u);
+  assert.deepEqual(app.messages('playback.ack'), []);
+});
 
 async function press(app) {
   const button = holdButton(app);
@@ -443,7 +600,9 @@ test('a successful private hold interrupts its pending turn at onstart and submi
   await act(() => holdButton(app).onPointerUp());
   assert.equal(engine.stopRequested, true, 'release requests the final result from the device');
   await act(() => engine.emit('end'));
-  assert.deepEqual(app.messages('user.message').at(-1), { type: 'user.message', text: '收到', mode_epoch: 1 });
+  const { client_req_id, ...message } = app.messages('user.message').at(-1);
+  assert.match(client_req_id, /^[a-f0-9-]{36}$/);
+  assert.deepEqual(message, { type: 'user.message', text: '收到', mode_epoch: 1 });
   assert.deepEqual(texts(app), [seed, '收到']);
   assert.equal(app.messages('turn.interrupt').length, 1);
 });

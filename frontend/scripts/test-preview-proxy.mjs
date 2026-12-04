@@ -10,7 +10,9 @@ import { loadConfigFromFile, preview } from "vite";
 
 test("预览与开发共用 HTTP 和 WebSocket 代理，预览能完成真实升级握手", async t => {
   const file = fileURLToPath(new URL("../vite.config.ts", import.meta.url));
-  const { config } = await loadConfigFromFile({ command: "serve", mode: "test", isPreview: true }, file);
+  const { config } = await loadConfigFromFile(
+    { command: "serve", mode: "test", isPreview: true }, file, undefined, undefined, undefined, "runner",
+  );
   const routes = config.preview?.proxy;
   assert.deepEqual(routes, config.server.proxy);
   assert.deepEqual(Object.keys(routes).sort(), ["/api", "/health", "/ws"]);

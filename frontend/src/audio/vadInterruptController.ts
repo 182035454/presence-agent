@@ -17,13 +17,19 @@ export interface VadFrame extends TurnScope {
   playing: boolean
   probability?: number
   noiseCalibrated?: boolean
+  playbackRms?: number
 }
 export type InterruptEvent = TurnScope & { type: 'turn.interrupt' }
 
 // A noise-calibrated local probability already checks signal-to-noise ratio.
 // Keep the higher absolute floor for callers supplying uncalibrated probabilities.
-export function confidentMicVoice(rms: number, probability: number, playing: boolean, calibrated = false): boolean {
-  const floor = calibrated ? (playing ? 0.0035 : 0.002) : (playing ? 0.022 : 0.009)
+export function confidentMicVoice(
+  rms: number, probability: number, playing: boolean, calibrated = false, playbackRms = 0,
+): boolean {
+  const baseline = calibrated ? (playing ? 0.0035 : 0.002) : (playing ? 0.022 : 0.009)
+  // A calibrated probability still needs a louder microphone signal during strong playback.
+  const echoFloor = playing && Number.isFinite(playbackRms) ? 0.18 * playbackRms : 0
+  const floor = Math.max(baseline, echoFloor)
   return probability <= 1 && probability >= (playing ? 0.88 : 0.67) && rms >= floor
 }
 
@@ -84,7 +90,7 @@ export class VadInterruptController {
     const p = f.probability
     const voiced = p === undefined
       ? !this.privateMode && rms >= (f.playing ? 0.085 : 0.032)
-      : confidentMicVoice(rms, p, f.playing, f.noiseCalibrated)
+      : confidentMicVoice(rms, p, f.playing, f.noiseCalibrated, f.playbackRms)
     if (Number.isFinite(rms) && voiced) {
       this.voicedMs += ms
       this.gapMs = 0
@@ -95,7 +101,7 @@ export class VadInterruptController {
     } else {
       this.voicedMs = this.gapMs = 0
     }
-    if (this.voicedMs >= (f.playing ? 300 : 140)) this.manualInterrupt(f)
+    if (this.voicedMs >= (f.playing ? 200 : 140)) this.manualInterrupt(f)
   }
 }
 

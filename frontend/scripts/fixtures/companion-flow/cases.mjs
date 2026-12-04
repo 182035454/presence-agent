@@ -558,6 +558,7 @@ async function nativeCutEnvelopes() {
   window.AudioContext = class extends OfflineAudioContext {
     constructor() { super(1, 8192, rate); ctx = this; }
     get state() { return "running"; }
+    get audioWorklet() { return undefined; } // Exercise the BufferSource fallback's gain envelopes.
   };
   const reports = [];
   try {
@@ -572,7 +573,7 @@ async function nativeCutEnvelopes() {
       try {
         play(1, 1, .5);
         const cut = ctx.suspend(1536 / rate);
-        const crossing = kind === "privacy-during-two-turns" ? ctx.suspend(2304 / rate) : null;
+        const crossing = kind === "privacy-during-two-turns" ? ctx.suspend(3072 / rate) : null;
         const output = ctx.startRendering();
         await cut;
         const at = Math.round(ctx.currentTime * rate);
@@ -596,10 +597,11 @@ async function nativeCutEnvelopes() {
         if (kind === "privacy") {
           near(10, .25); near(20, 0); near(95, 0);
         } else if (crossing) {
-          near(24, .5 * (1 - 24/95) + .125);
-          near(52, .0625); near(96, .0625); // public PCM only, for both private gains
+          near(24, .5 * (1 - 24/95));
+          near(52, .5 * (1 - 52/95) + .125);
+          near(74, .0625); near(96, 0); near(120, .0625);
         } else {
-          const fresh = kind === "stopTurn+new" ? .125 : 0;
+          const fresh = kind === "stopTurn+new" ? .125 : 0; // New turn is audible after its 45 ms prebuffer.
           near(5, .5 * (1 - 5/95)); near(47.5, .25 + fresh);
           near(94, .5 / 95 + fresh); near(95, fresh); near(150, fresh);
         }
@@ -612,6 +614,55 @@ async function nativeCutEnvelopes() {
 }
 try { results.push({ name: "真实 Web Audio 样本验证普通 95 ms、隐私 20 ms、重叠淡出及新轮隔离", detail: await nativeCutEnvelopes() }); }
 catch (error) { results.push({ name: "真实 Web Audio 样本验证普通 95 ms、隐私 20 ms、重叠淡出及新轮隔离", error: String(error?.message ?? error) }); }
+
+async function nativePlaybackWorklet() {
+  const rate = 48000, inputRate = 32000, NativeContext = window.AudioContext;
+  const starts = [], acks = [];
+  let ctx, loaded;
+  window.AudioContext = class extends OfflineAudioContext {
+    constructor() {
+      super(1, 12000, rate);
+      ctx = this;
+      const add = this.audioWorklet.addModule.bind(this.audioWorklet);
+      this.audioWorklet.addModule = (...args) => { loaded = add(...args); return loaded; };
+    }
+    get state() { return "running"; }
+    createBufferSource() { throw Error("Playback unexpectedly used BufferSource"); }
+  };
+  const player = new PcmPlayer(ack => acks.push(ack), (...start) => starts.push(start));
+  try {
+    const wave = time => .55 * Math.cos(2 * Math.PI * 440 * time);
+    const input = Int16Array.from({ length: 4097 }, (_, i) => Math.round(32768 * wave(i / inputRate)));
+    check(player.beginSegment(1, 3, 1), "PcmPlayer rejected the segment");
+    for (let start = 0; start < input.length; start += 683) {
+      const part = input.subarray(start, start + 683);
+      const encoded = btoa(String.fromCharCode(...new Uint8Array(part.buffer, part.byteOffset, part.byteLength)));
+      check(player.enqueuePcmBase64(1, 3, 1, encoded, inputRate), "PcmPlayer rejected a PCM fragment");
+    }
+    player.markSegmentEnd(1, 3, 1);
+    check(loaded, "Playback has not tried to load its AudioWorklet");
+    await loaded;
+    const audio = (await ctx.startRendering()).getChannelData(0);
+    for (let n = 0; n < 40 && acks.length < 1; n++) await new Promise(r => setTimeout(r, 10));
+    const onset = audio.findIndex(sample => sample !== 0);
+    check(onset >= .04 * rate && onset <= .06 * rate, "AudioWorklet onset outside jitter window: " + onset);
+    let maxError = 0;
+    for (let i = 0; i <= Math.floor((input.length - 1) * rate / inputRate); i++) {
+      maxError = Math.max(maxError, Math.abs(audio[onset + i] - wave(i / rate)));
+    }
+    check(maxError < .0006, "32 kHz fragment seam error: " + maxError);
+    check(starts.length === 1 && starts[0][3] === onset / rate, "Segment starts at the render-frame boundary");
+    check(acks.length === 1 && acks[0].status === "spoken" && acks[0].turn_id === 3,
+      "Expected a single acknowledgment after the end marker and final PCM");
+    return `32→48 kHz sample error ${maxError.toFixed(5)}, onset ${onset / rate * 1000} ms`;
+  } finally {
+    player.dispose();
+    window.AudioContext = NativeContext;
+  }
+}
+try { results.push({ name: "真实 AudioWorklet 连续播放重采样、45 ms 预缓冲、口型起点和段尾回执", detail: await nativePlaybackWorklet() }); }
+catch (error) { results.push({ name: "真实 AudioWorklet 连续播放重采样、45 ms 预缓冲、口型起点和段尾回执", error: String(error?.message ?? error) }); }
+
 // Exercise the shipping AudioWorklet in Edge's real audio rendering thread. The
 // browser permissions policy blocks physical devices; only this buffer can enter.
 async function nativeMicFrames() {

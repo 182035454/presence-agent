@@ -18,16 +18,21 @@ export const FaceDetector = {
     close() {},
   }),
 };
+export const ObjectDetector = {
+  createFromOptions: async () => ({ detectForVideo: bitmap => ({ detections: bitmap.detections }) }),
+};
 export function VrmStage() { throw new Error('The fixture does not render a 3D stage'); }
 
-export async function loadFlows() {
+export async function withSourceModules(load, override = () => undefined) {
   const hooks = registerHooks({
     resolve(specifier, context, next) {
       if (context.parentURL?.startsWith(source.href)) {
+        const replacement = override(specifier);
+        if (replacement) return { url: replacement, shortCircuit: true };
         if (specifier === '@mediapipe/tasks-vision' || specifier === './vrm/VrmStage') {
           return { url: import.meta.url, shortCircuit: true };
         }
-        if (specifier.endsWith('?url')) {
+        if (/\?url(?:&no-inline)?$/.test(specifier)) {
           return { url: 'data:text/javascript,export default "offline-asset"', shortCircuit: true };
         }
         if (specifier.startsWith('.') && !/\.\w+$/.test(specifier)) {
@@ -50,15 +55,21 @@ export async function loadFlows() {
     },
   });
   try {
+    return await load(source);
+  } finally {
+    hooks.deregister();
+  }
+}
+
+export async function loadFlows() {
+  return withSourceModules(async source => {
     const [{ default: App }, { useHoldSpeech }, { useFacePresence }] = await Promise.all([
       import(new URL('App.tsx', source)),
       import(new URL('audio/useHoldSpeech.ts', source)),
       import(new URL('vision/useFacePresence.ts', source)),
     ]);
     return { App, useHoldSpeech, useFacePresence };
-  } finally {
-    hooks.deregister();
-  }
+  });
 }
 
 function elements(node) {
@@ -163,7 +174,7 @@ async function renderTab(t, useFlow, { Recognizer, AudioContext, install, strict
     throw error;
   }
   return {
-    current: () => current, video, effects, dispose,
+    current: () => current, video, effects, dispose, pendingFrames: () => frames.size,
     open() { socket.readyState = MemorySocket.OPEN; socket.onopen(); },
     disconnect() { socket.close(); socket.onclose(); },
     receive(message) { socket.onmessage({ data: JSON.stringify(message) }); },

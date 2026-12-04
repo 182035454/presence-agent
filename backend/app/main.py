@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import aclosing, asynccontextmanager
 import hmac
 import json
@@ -106,10 +106,14 @@ def _redact_private_metadata(snap: dict[str, object]) -> None:
     snap["recent_events"] = []
 
 
-async def _ws_send_json(ws: WebSocket, payload: dict[str, object]) -> bool:
+async def _ws_send_json(
+    ws: WebSocket, payload: dict[str, object], *, should_send: Callable[[], bool] | None = None,
+) -> bool:
     lock = _ws_send_locks.setdefault(id(ws), asyncio.Lock())
     try:
         async with lock:
+            if should_send is not None and not should_send():
+                return False
             await ws.send_json(payload)
         return True
     except (WebSocketDisconnect, RuntimeError, ConnectionError):
@@ -177,16 +181,19 @@ def _is_controller_conn(conn_id: str) -> bool:
 async def _broadcast_mode_state(snap: dict[str, object], fallback_ws: WebSocket | None = None) -> None:
     sent_to_fallback = False
     snap_epoch = snap.get("mode_epoch")
+
+    def current() -> bool:
+        return not isinstance(snap_epoch, int) or session.mode_epoch == snap_epoch
+
     for cid, client in list(_connected_clients.items()):
-        if isinstance(snap_epoch, int) and session.mode_epoch != snap_epoch:
+        if not current():
             return
         if client is fallback_ws:
             sent_to_fallback = True
-        await _ws_send_json(client, _mode_state_message(snap, is_controller=session.is_controller(cid), connection_id=cid))
-    if fallback_ws is not None and not sent_to_fallback:
-        if isinstance(snap_epoch, int) and session.mode_epoch != snap_epoch:
-            return
-        await _ws_send_json(fallback_ws, _mode_state_message(snap))
+        await _ws_send_json(client, _mode_state_message(snap, is_controller=session.is_controller(cid), connection_id=cid),
+                            should_send=current)
+    if fallback_ws is not None and not sent_to_fallback and current():
+        await _ws_send_json(fallback_ws, _mode_state_message(snap, is_controller=False), should_send=current)
 
 
 def _cancel_reply_task(task: asyncio.Task) -> None:
@@ -425,6 +432,7 @@ async def _stream_turn_reply(
     *,
     started_at: float | None = None,
     owner_conn_id: str | None = None,
+    client_req_id: str | None = None,
 ) -> None:
     def current() -> bool:
         return (
@@ -444,6 +452,8 @@ async def _stream_turn_reply(
     scope = {"mode": mode, "mode_epoch": epoch, "turn_id": turn_id}
     if obs_id is not None:
         scope["obs_id"] = obs_id
+    if client_req_id is not None:
+        scope["client_req_id"] = client_req_id
     # The model has a bounded reply length. Queue text only; the separate audio
     # consumer holds at most one additional PCM block and never opens two Jingjing streams.
     ready: asyncio.Queue[str | None] = asyncio.Queue()
@@ -455,7 +465,7 @@ async def _stream_turn_reply(
 
     async def send_frame(payload: dict[str, object]) -> bool:
         nonlocal client_gone
-        ok = await _ws_send_json(ws, payload)
+        ok = await _ws_send_json(ws, payload, should_send=current)
         if not ok:
             client_gone = True
         return ok
@@ -491,6 +501,8 @@ async def _stream_turn_reply(
                     ready.put_nowait(sentence)
         except Exception as exc:
             chat_failed = True
+            if current():
+                session.playback_stopped()
             await report(exc, "chat")
         finally:
             ready.put_nowait(None)
@@ -568,13 +580,14 @@ async def _stream_turn_reply(
             await asyncio.gather(speaker, return_exceptions=True)
         else:
             await asyncio.shield(speaker)
-        if current() and not client_gone:
+        if current() and not client_gone and not chat_failed:
             done_payload: dict[str, object] = {
                 "type": "turn.done",
                 **scope,
                 "segment_count": text_count,
             }
-            if chat_failed or tts_failed:
+            if tts_failed:
+                # The text stream still completes after the voice error.
                 done_payload["failed"] = True
                 done_payload["audio_segments"] = audio_count
             await send_frame(done_payload)
@@ -592,26 +605,32 @@ async def _stream_turn_reply(
 async def _inspect_frame(
     ws: WebSocket, conn_id: str, obs_id: str, epoch: int, label: str, crop: str
 ) -> None:
+    def current() -> bool:
+        return session.is_controller(conn_id) and session.can_accept_observation(obs_id, epoch, owner_conn_id=conn_id)
+
     try:
-        result = await adapters.inspect_object(label, crop)
-        if not session.is_controller(conn_id) or not session.store_observation_candidate(obs_id, epoch, result.summary, result.suggested_reply):
+        try:
+            result = await adapters.inspect_object(label, crop)
+        except Exception as exc:
+            session.log_event("vision.failed", obs_id=obs_id, error=type(exc).__name__)
+            await _ws_send_json(ws, {"type": "obs.error", "obs_id": obs_id, "mode_epoch": epoch},
+                                should_send=current)
             return
-        if session.can_accept_observation(obs_id, epoch, owner_conn_id=conn_id):
-            await ws.send_json(
+        if current() and session.store_observation_candidate(obs_id, epoch, result.summary, result.suggested_reply):
+            await _ws_send_json(
+                ws,
                 {
                     "type": "obs.candidate",
                     "obs_id": obs_id,
                     "mode_epoch": epoch,
                     "summary": result.summary,
                     "suggested_reply": result.suggested_reply,
-                }
+                },
+                should_send=current,
             )
-    except asyncio.CancelledError:
-        raise
-    except Exception as exc:
-        session.log_event("vision.failed", obs_id=obs_id, error=type(exc).__name__)
-        if session.is_controller(conn_id) and session.can_accept_observation(obs_id, epoch, owner_conn_id=conn_id):
-            await ws.send_json({"type": "obs.error", "obs_id": obs_id, "mode_epoch": epoch})
+    except OSError:
+        # Transport failure while delivering a vision result is a disconnect.
+        pass
     finally:
         if _active_vision_tasks.get(obs_id) is asyncio.current_task():
             _active_vision_tasks.pop(obs_id, None)
@@ -644,7 +663,8 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     # Persisted controller claim: never read control_token from URL query string (prevents URL/log leaks).
     # First-ever connection auto-pairs ONLY from loopback; returning controllers authenticate via in-band control.auth.
     issued_token: str | None = None
-    if not session.has_paired_controller() and _can_claim_local_ws(ws, origin):
+    local_peer = _can_claim_local_ws(ws, origin)
+    if not session.has_paired_controller() and local_peer:
         issued_token = session.claim_initial_controller(conn_id)
 
     is_ctrl = _is_controller_conn(conn_id)
@@ -682,24 +702,24 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             obs_id = _safe_str(msg.get("obs_id"), max_len=_MAX_OBS_ID_CHARS)
 
             if msg_type == "control.reclaim":
-                if not _is_loopback_client(ws) or (origin and not is_loopback_url(origin)):
+                if not local_peer:
                     reason = "loopback_required"
                 else:
                     token = session.reclaim_controller(conn_id, set(_connected_clients))
                     if token is not None:
-                        await ws.send_json({"type": "control.granted", "control_token": token,
+                        await _ws_send_json(ws, {"type": "control.granted", "control_token": token,
                                             "mode_epoch": session.mode_epoch})
                         await _broadcast_mode_state(session.state_snapshot())
                         continue
                     reason = "controller_online"
-                await ws.send_json({"type": "control.denied", "action": msg_type, "reason": reason,
+                await _ws_send_json(ws, {"type": "control.denied", "action": msg_type, "reason": reason,
                                     "controller_online": session.active_controller_conn_id in _connected_clients,
                                     "mode_epoch": session.mode_epoch})
                 continue
 
             if msg_type == "control.auth":
                 provided_token = _safe_str(msg.get("control_token"), max_len=256)
-                if session.authenticate_controller(
+                if local_peer and session.authenticate_controller(
                     conn_id,
                     provided_token,
                     active_connections=set(_connected_clients.keys()),
@@ -707,12 +727,13 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     await _broadcast_mode_state(session.state_snapshot(), fallback_ws=ws)
                 else:
                     reason = (
-                        "controller_online"
-                        if session.active_controller_conn_id in _connected_clients
+                        "loopback_required" if not local_peer else
+                        "controller_online" if session.active_controller_conn_id in _connected_clients
                         and session.active_controller_conn_id != conn_id
                         else "invalid_token"
                     )
-                    await ws.send_json(
+                    await _ws_send_json(
+                        ws,
                         {
                             "type": "control.denied",
                             "action": "control.auth",
@@ -723,7 +744,12 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 continue
 
             if msg_type == "privacy.cut":
-                # Fail-safe: ANY connected client may trigger an emergency cut to public mode
+                # Any loopback tab may trigger an emergency cut to public mode.
+                if not local_peer:
+                    session.log_event("control.denied", action=msg_type, reason="loopback_required", conn_id=conn_id)
+                    await _ws_send_json(ws, {"type": "control.denied", "action": msg_type,
+                                             "reason": "loopback_required", "mode_epoch": session.mode_epoch})
+                    continue
                 if epoch != session.mode_epoch or session.mode == "public":
                     continue
                 _cancel_all_inflight_tasks()
@@ -747,7 +773,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             elif msg_type == "resume.private":
                 if not _is_controller_conn(conn_id):
                     session.log_event("control.denied", action="resume.private", conn_id=conn_id)
-                    await ws.send_json({"type": "control.denied", "action": "resume.private", "mode_epoch": session.mode_epoch})
+                    await _ws_send_json(ws, {"type": "control.denied", "action": "resume.private", "mode_epoch": session.mode_epoch})
                     continue
                 if session.mode != "public" or epoch != session.mode_epoch:
                     continue
@@ -760,12 +786,12 @@ async def websocket_endpoint(ws: WebSocket) -> None:
 
             elif msg_type in ("memory.list", "memory.delete"):
                 if session.mode != "private" or epoch != session.mode_epoch or not _is_controller_conn(conn_id):
-                    await ws.send_json({"type": "control.denied", "action": msg_type, "mode_epoch": session.mode_epoch})
+                    await _ws_send_json(ws, {"type": "control.denied", "action": msg_type, "mode_epoch": session.mode_epoch})
                     continue
                 if msg_type == "memory.delete":
                     key = msg.get("slot_key")
                     if not isinstance(key, str) or not key.strip():
-                        await ws.send_json({"type": "control.denied", "action": msg_type, "mode_epoch": epoch})
+                        await _ws_send_json(ws, {"type": "control.denied", "action": msg_type, "mode_epoch": epoch})
                         continue
                     if key.startswith("pref:"):
                         key = "private_chat:slot:" + key
@@ -777,19 +803,23 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                             previous = session.turn_id
                             _cancel_reply_tasks()
                             session.start_reply_turn()
-                            await ws.send_json({"type": "turn.interrupted", "turn_id": previous, "mode_epoch": epoch})
+                            await _ws_send_json(ws, {"type": "turn.interrupted", "turn_id": previous, "mode_epoch": epoch})
                 if session.mode != "private" or epoch != session.mode_epoch or not _is_controller_conn(conn_id):
                     continue
-                await ws.send_json({"type": "memory.items", "mode": "private", "mode_epoch": epoch,
-                                    "items": session.private_memory.list_private_memories()})
+                await _ws_send_json(ws, {"type": "memory.items", "mode": "private", "mode_epoch": epoch,
+                                         "items": session.private_memory.list_private_memories()},
+                                    should_send=lambda: session.mode == "private" and epoch == session.mode_epoch
+                                    and _is_controller_conn(conn_id))
                 if msg_type == "memory.delete":
-                    await ws.send_json(_mode_state_message(session.state_snapshot(), is_controller=_is_controller_conn(conn_id)))
+                    await _ws_send_json(ws, _mode_state_message(
+                        session.state_snapshot(), is_controller=_is_controller_conn(conn_id), connection_id=conn_id,
+                    ))
 
             elif msg_type == "turn.interrupt":
                 interrupted = _safe_int(msg.get("turn_id"), 0)
                 own_public_reply = session.mode == "public" and public_reply == (epoch, interrupted)
                 if not _is_controller_conn(conn_id) and not own_public_reply:
-                    await ws.send_json({"type": "control.denied", "action": msg_type, "mode_epoch": session.mode_epoch})
+                    await _ws_send_json(ws, {"type": "control.denied", "action": msg_type, "mode_epoch": session.mode_epoch})
                     continue
                 if not session.is_active_turn(interrupted, epoch):
                     continue
@@ -799,7 +829,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 _cancel_reply_tasks()
                 local_active_task = None
                 speaking_obs = None
-                await ws.send_json({"type": "turn.interrupted", "turn_id": interrupted, "mode_epoch": epoch})
+                await _ws_send_json(ws, {"type": "turn.interrupted", "turn_id": interrupted, "mode_epoch": epoch})
 
             elif msg_type == "playback.ack":
                 ack_turn = _safe_int(msg.get("turn_id"), 0)
@@ -823,23 +853,18 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 global _active_public_reply
                 if session.mode == "private" and not _is_controller_conn(conn_id):
                     session.log_event("control.denied", action="user.message", conn_id=conn_id)
-                    await ws.send_json({"type": "control.denied", "action": "user.message", "mode_epoch": session.mode_epoch})
+                    await _ws_send_json(ws, {"type": "control.denied", "action": "user.message", "mode_epoch": session.mode_epoch})
                     continue
                 text = _safe_str(msg.get("text"), max_len=_MAX_USER_TEXT_CHARS)
                 if not text:
                     continue
+                req_id = msg.get("client_req_id")
+                client_req_id = req_id if isinstance(req_id, str) and 0 < len(req_id) <= 128 else None
                 prev_public = _active_public_reply if session.mode == "public" and _reply_busy() else None
                 turn_id = session.start_user_turn(text, epoch)
                 if turn_id is None:
                     continue
                 _cancel_reply_tasks()
-                if prev_public and prev_public[0] != conn_id and prev_public[1] == epoch:
-                    displaced_ws = _connected_clients.get(prev_public[0])
-                    if displaced_ws is not None:
-                        await _ws_send_json(
-                            displaced_ws,
-                            {"type": "turn.interrupted", "turn_id": prev_public[2], "mode_epoch": epoch},
-                        )
                 for oid, task in list(local_vision_tasks.items()):
                     task.cancel()
                     if _active_vision_tasks.get(oid) is task:
@@ -904,12 +929,23 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                         mode=turn_mode,
                         started_at=received_at,
                         owner_conn_id=conn_id,
+                        client_req_id=client_req_id,
                     )
                 )
                 _track_reply_task(local_active_task)
-                await _ws_send_json(ws, _mode_state_message(
+                snap = _mode_state_message(
                     session.state_snapshot(), is_controller=_is_controller_conn(conn_id), connection_id=conn_id
-                ))
+                )
+                if client_req_id is not None:
+                    snap["client_req_id"] = client_req_id
+                if prev_public and prev_public[0] != conn_id and prev_public[1] == epoch:
+                    displaced_ws = _connected_clients.get(prev_public[0])
+                    if displaced_ws is not None:
+                        await _ws_send_json(
+                            displaced_ws,
+                            {"type": "turn.interrupted", "turn_id": prev_public[2], "mode_epoch": epoch},
+                        )
+                await _ws_send_json(ws, snap, should_send=_can_send)
 
             elif msg_type == "obs.begin":
                 if not _is_controller_conn(conn_id) or not obs_id:
@@ -931,7 +967,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     obs = session.get_observation(obs_id)
                     obs.origin_turn_id = session.start_reply_turn()
                     speaking_obs = None
-                    await ws.send_json({"type": "turn.interrupted", "turn_id": previous, "mode_epoch": epoch})
+                    await _ws_send_json(ws, {"type": "turn.interrupted", "turn_id": previous, "mode_epoch": epoch})
 
             elif msg_type == "obs.end":
                 if not _is_controller_conn(conn_id) or epoch != session.mode_epoch:

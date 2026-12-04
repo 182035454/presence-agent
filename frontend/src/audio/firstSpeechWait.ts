@@ -1,27 +1,23 @@
 export type SpeechWaitPhase = "idle" | "thinking" | "thinking-long" | "preparing";
-type PendingRequest = { epoch: number; afterTurn: number; preparing: boolean; cancelledAt?: number };
+type PendingRequest = { epoch: number; afterTurn: number; preparing: boolean; requestId?: string; turn?: number };
+type CancelledRequest = PendingRequest & { cancelledAt: number };
 const STALE_CANCEL_MS = 5000;
-type StageMessage = { stage?: string; mode?: string; mode_epoch?: number; turn_id?: number; obs_id?: string };
+type StageMessage = { stage?: string; mode?: string; mode_epoch?: number; turn_id?: number; obs_id?: string; client_req_id?: string };
 type WaitScope = { mode: string; epoch: number; controller: boolean; turnFloor: number; lastTurn: number };
 
 // A request can be interrupted before the first server turn ID or PCM packet arrives.
 export class FirstSpeechWait {
   private request?: PendingRequest;
-  private cancelled: PendingRequest[] = [];
+  private cancelled: CancelledRequest[] = [];
   private timer?: ReturnType<typeof setTimeout>;
   private readonly notify: (phase: SpeechWaitPhase) => void;
 
   constructor(notify: (phase: SpeechWaitPhase) => void) { this.notify = notify; }
 
-  start(epoch: number, afterTurn: number) {
+  start(epoch: number, afterTurn: number, requestId?: string) {
     this.finish();
-    const now = Date.now();
-    // Drop expired cancelled entries whose request never produced a server turn_id so they
-    // cannot linger indefinitely and kill a much later legitimate turn.
-    this.cancelled = this.cancelled.filter(
-      r => r.epoch === epoch && (r.cancelledAt === undefined || now - r.cancelledAt < STALE_CANCEL_MS)
-    );
-    const request = { epoch, afterTurn, preparing: false };
+    this.cancelled = this.cancelled.filter(r => r.epoch === epoch && this.keepCancellation(r));
+    const request = { epoch, afterTurn, preparing: false, requestId };
     this.request = request;
     this.notify("thinking");
     this.timer = setTimeout(() => {
@@ -36,37 +32,59 @@ export class FirstSpeechWait {
     this.notify("preparing");
   }
 
-  onStage(msg: StageMessage, scope: WaitScope, stopWaitingTurn: (epoch: number, turn: number) => boolean) {
+  trackTurn(epoch: number, turn: number, requestId?: string) {
+    const request = this.request;
+    if (!request || request.epoch !== epoch || !Number.isSafeInteger(turn) || turn <= request.afterTurn ||
+        (requestId !== undefined && request.requestId !== requestId) ||
+        (request.turn !== undefined && request.turn !== turn)) return false;
+    request.turn = turn;
+    return true;
+  }
+
+  boundTurn(epoch: number) {
+    const request = this.request;
+    if (request?.epoch === epoch && request.turn !== undefined) return { turn: request.turn, requestId: request.requestId };
+  }
+
+  onStage(msg: StageMessage, scope: WaitScope, stopWaitingTurn: (epoch: number, turn: number, requestId?: string) => boolean) {
     const turn = msg.turn_id;
     if (msg.stage !== "synthesizing" || msg.mode !== scope.mode || msg.mode_epoch !== scope.epoch ||
         msg.obs_id !== undefined || (scope.mode === "private" && !scope.controller) ||
         typeof turn !== "number" || !Number.isSafeInteger(turn) || turn <= scope.turnFloor || turn < scope.lastTurn) {
       return false;
     }
-    if (stopWaitingTurn(scope.epoch, turn)) return true;
-    const request = this.request;
-    if (!request || request.epoch !== scope.epoch || turn <= request.afterTurn) return false;
-    this.prepare(request);
+    if (stopWaitingTurn(scope.epoch, turn, msg.client_req_id)) return true;
+    if (!this.trackTurn(scope.epoch, turn, msg.client_req_id)) return false;
+    this.prepare(this.request!);
     return true;
   }
 
   interrupt(epoch: number) {
     if (!this.request || this.request.epoch !== epoch) return false;
     this.cancelled.push({ ...this.request, cancelledAt: Date.now() });
+    if (this.cancelled.length > 128) this.cancelled.shift();
     this.finish();
     return true;
   }
 
-  takeCancelledTurn(epoch: number, turn: number) {
-    const now = Date.now();
-    this.cancelled = this.cancelled.filter(
-      r => r.cancelledAt === undefined || now - r.cancelledAt < STALE_CANCEL_MS
-    );
-    const first = this.cancelled[0];
-    if (!first || first.epoch !== epoch || !Number.isSafeInteger(turn) || turn <= first.afterTurn) return false;
-    this.cancelled.shift();
-    // mode.state and segment.begin can describe the same turn.
-    for (const next of this.cancelled) next.afterTurn = Math.max(next.afterTurn, turn);
+  private keepCancellation(request: CancelledRequest) {
+    return request.requestId !== undefined || Date.now() - request.cancelledAt < STALE_CANCEL_MS;
+  }
+
+  takeCancelledTurn(epoch: number, turn: number, requestId?: string) {
+    if (!Number.isSafeInteger(turn)) return false;
+    this.cancelled = this.cancelled.filter(r => this.keepCancellation(r));
+    const index = this.cancelled.findIndex(r => r.epoch === epoch && turn > r.afterTurn &&
+      (r.turn === undefined || r.turn === turn) &&
+      (requestId !== undefined ? r.requestId === requestId : Date.now() - r.cancelledAt < STALE_CANCEL_MS));
+    if (index < 0) return false;
+    this.cancelled.splice(index, 1);
+    // Only legacy replies need a FIFO floor to deduplicate multiple events for one turn.
+    if (requestId === undefined) {
+      for (const next of this.cancelled) {
+        if (next.turn === undefined) next.afterTurn = Math.max(next.afterTurn, turn);
+      }
+    }
     return true;
   }
 

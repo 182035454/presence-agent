@@ -299,6 +299,51 @@ def test_summary_only_name_and_late_unsequenced_import_cannot_reappear(tmp_path)
         assert "pref:identity:name" in active(s.private_memory)
 
 
+@pytest.mark.parametrize(("source", "command"), [
+    ("summary", "忘掉我的名字"),
+    ("summary", "忘掉我叫青禾"),
+    ("history", "忘掉我叫青禾"),
+])
+def test_structured_forget_still_reaches_history_and_summary_without_a_live_slot(tmp_path, source, command):
+    with opened(tmp_path) as s:
+        store = s.private_memory
+        if source == "summary":
+            store.save_summary("【已确认事实】你叫青禾。周日还书。", 2)
+        else:
+            store.apply_fact_ops([], "legacy-turn", user_turn=(1, "我叫青禾"))
+        assert not store.list_private_memories()
+        say(s, command)
+        assert events(store, s._last_user_event_id) == [("private_chat", "pref:identity:name", "revoke")]
+        assert "已经忘掉" in s.last_forget_reply
+        assert "青禾" not in store.private_recall_text("你叫青禾。")
+
+
+def test_unrelated_history_with_the_same_name_does_not_create_a_revoke(tmp_path):
+    with opened(tmp_path) as s:
+        s.private_memory.save_summary("室友叫青禾。别人曾说过青禾。", 2)
+        say(s, "忘掉我叫青禾")
+        assert events(s.private_memory, s._last_user_event_id) == []
+        assert s.last_forget_reply.startswith("没找到")
+
+
+def test_forgetting_multiple_items_only_revokes_the_saved_slots(tmp_path):
+    with opened(tmp_path) as s:
+        say(s, "租房预算1800元")
+        say(s, "忘掉我叫青禾，忘掉租房预算")
+        assert events(s.private_memory, s._last_user_event_id) == [("private_chat", "pref:budget:租房", "revoke")]
+
+
+def test_bare_forget_requires_memory_context_or_an_exact_stored_entity(tmp_path):
+    with opened(tmp_path) as s:
+        say(s, "我叫青禾")
+        say(s, "忘掉无关文件")
+        assert s.last_forget_reply is None
+        say(s, "忘掉无关文件的记录")
+        assert s.last_forget_reply.startswith("没找到")
+        say(s, "忘掉青禾")
+        assert events(s.private_memory, s._last_user_event_id) == [("private_chat", "pref:identity:name", "revoke")]
+
+
 def test_question_about_forgetting_is_not_a_deletion(tmp_path):
     with opened(tmp_path) as s:
         say(s, "我叫小雪")

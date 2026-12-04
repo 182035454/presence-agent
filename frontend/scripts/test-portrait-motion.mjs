@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import * as THREE from 'three';
 import { framePortrait, getMmdBones, loadAvatar, portraitFov, relaxArms } from '../src/vrm/avatarRig.ts';
 import { loadVrmaClip, VrmaPlayer } from '../src/vrm/vrmaPlayer.ts';
+import { MicroActing } from '../src/vrm/microActing.ts';
 import { hasLocalPmx, loadBundledPlayer, loadLocalPmx, stubVrmTextures } from './pmx-node-fixture.mjs';
 
 const idle = 'idle_loop';
@@ -327,6 +328,38 @@ for (const format of ['vrm', 'pmx']) {
           }
         }
       }
+    });
+
+    await t.test('a speaking beat retains its authored arm angles and clears the portrait after rig.update', () => {
+      const player = new VrmaPlayer(rig.root);
+      player.addClip(idle, clips.get(idle));
+      const actor = new MicroActing(format);
+      assert.ok(actor.beginTurn(1, 1));
+      assert.ok(actor.cue({ epoch: 1, turnId: 1, action: 'emphasize', accentSec: .5, emotion: 'surprised' }));
+      const samples = [];
+      let apexFlex = 0;
+      try {
+        for (let i = 0; i <= 30; i++) {
+          player.update(dt, true, () => .5);
+          rig.update(0);
+          const body = actor.sample(i * dt).upperBody;
+          apexFlex = Math.max(apexFlex, body.rightElbowFlex);
+          const entries = [
+            ['rightShoulder', body.rightShoulderRoll], ['rightUpperArm', body.rightArmPitch], ['rightLowerArm', body.rightElbowFlex],
+          ].map(([name, angle]) => [rig.bones[name], rig.bones[name].quaternion.clone(), Math.abs(angle)]);
+          rig.update(dt, body);
+          for (const [bone, base, expected] of entries) {
+            const actual = bone.quaternion.clone().normalize().angleTo(base.normalize());
+            assert.ok(Math.abs(actual - expected) < 1e-5, `${bone.name}: frame ${i} keeps ${actual}, expected ${expected}`);
+          }
+          samples.push({ ...probe(), at: 'speaking beat frame ' + i });
+          for (const [bone, base] of entries) bone.quaternion.copy(base);
+        }
+      } finally {
+        player.dispose();
+      }
+      assert.ok(apexFlex > .18, 'the test reached a sustained elbow accent');
+      assertSafe(samples);
     });
   });
 }

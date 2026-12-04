@@ -7,6 +7,7 @@ import type { MmdPhysicsProfile, PhysicsStats } from "./pmxPhysicsProfile.ts";
 import { bindPmxFace, bindVrmFace, unitWeight, type RigEmotion } from "./faceBindings.ts";
 import { bindPmxMouth } from "./pmxMouth.ts";
 import { garmentForearmDirection, loweredArmDirection, pmxArmSpread } from "./pmxArmClearance.ts";
+import type { ActingFrame } from "./microActing.ts";
 
 export interface AvatarSource { format: "vrm" | "pmx"; url: string; name: string; profile?: MmdPhysicsProfile }
 
@@ -60,7 +61,7 @@ export interface AvatarRig {
   bones: Bones;
   rest?: Partial<Record<ArmJoint, ArmRest>>;
   express(mouth: number | MouthFrame, blink: number, happy: number, emotion?: RigEmotion): void;
-  update(delta: number): void;
+  update(delta: number, speech?: ActingFrame["upperBody"]): void;
   resetPhysics?(): void;
   dispose(): void;
 }
@@ -141,7 +142,11 @@ async function mmdRig(mesh: THREE.SkinnedMesh, profile: MmdPhysicsProfile = "por
       face.clear();
       face.apply(happy, emotion);
     },
-    update(delta) { limitPortraitPose(mesh); physics?.update(delta); },
+    update(this: AvatarRig, delta, speech) {
+      limitPortraitPose(mesh);
+      if (speech) applySpeakingArms(this, speech);
+      physics?.update(delta);
+    },
     resetPhysics() { physics?.reset(); },
     dispose() {
       if (!physics) return;
@@ -209,8 +214,9 @@ export async function loadAvatar(source: AvatarSource, lookTarget: THREE.Object3
       expressions?.setValue("blinkLeft", blinkBoth ? 0 : lid);
       expressions?.setValue("blinkRight", blinkBoth ? 0 : lid);
     },
-    update(delta) {
+    update(this: AvatarRig, delta, speech) {
       limitPortraitPose(vrm.scene);
+      if (speech) applySpeakingArms(this, speech);
       face.beforeUpdate();
       vrm.update(delta);
       face.apply(smile, mood);
@@ -227,8 +233,7 @@ const portraitLimits = new WeakMap<THREE.Object3D, JointLimit[]>();
 function limitPortraitPose(root: THREE.Object3D) {
   const limits = portraitLimits.get(root);
   if (!limits) return;
-  // Also bound the final composition of mocap, tracking, and speaking gestures
-  // before spring bones or Bullet follow it. Never write to attachment bones.
+  // Bound tracking and mocap before adding the small authored speaking beat.
   for (const { bone, rest, radians } of limits) {
     const distance = bone.quaternion.angleTo(rest);
     if (distance > radians) bone.quaternion.rotateTowards(rest, distance - radians);
@@ -284,7 +289,7 @@ function rotateFromRest(rest: ArmRest | undefined, angle: number) {
 }
 
 // Add one speech beat to the current mocap pose. VrmStage restores that pose after drawing.
-export function applySpeakingArms(rig: AvatarRig, body: { rightShoulderRoll: number; rightArmPitch: number; rightElbowFlex: number }) {
+function applySpeakingArms(rig: AvatarRig, body: ActingFrame["upperBody"]) {
   for (const [joint, angle] of [
     ["rightShoulder", -body.rightShoulderRoll], ["rightUpperArm", body.rightArmPitch], ["rightLowerArm", body.rightElbowFlex],
   ] as const) {

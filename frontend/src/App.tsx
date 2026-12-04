@@ -19,8 +19,7 @@ import {
   type GazeCalibration,
 } from "./vision/gazeCalibration";
 import { probeLocalPmx } from "./vision/pmxProbe";
-import { isFreshSingleFace } from "./vision/cameraFreshness";
-import { useFacePresence } from "./vision/useFacePresence";
+import { useFacePresence, type FaceFrame } from "./vision/useFacePresence";
 import {
   readTabControlToken,
   saveTabControlToken,
@@ -132,6 +131,10 @@ export default function App() {
   const [input, setInput] = useState<string>("");
   const [inspectOpen, setInspectOpen] = useState<boolean>(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
+  const [vnTheme, setVnTheme] = useState<"dark" | "light">("dark");
+  const [sceneBg, setSceneBg] = useState<"room" | "office" | "studio">("room");
+  const [logOpen, setLogOpen] = useState(false);
+  const [uiHidden, setUiHidden] = useState(false);
   const memoryEpoch = useRef<number | null>(null);
   const [memoryItems, setMemoryItems] = useState<MemoryItem[] | null>(null);
   const refreshHealth = useCallback(async () => {
@@ -221,8 +224,8 @@ export default function App() {
     clearPlaybackUi();
     send({ ...event });
   }));
-  const stopWaitingTurn = useCallback((epoch: number, turn: number) => {
-    if (!firstSpeech.takeCancelledTurn(epoch, turn)) return false;
+  const stopWaitingTurn = useCallback((epoch: number, turn: number, requestId?: string) => {
+    if (!firstSpeech.takeCancelledTurn(epoch, turn, requestId)) return false;
     minAcceptedTurnIdRef.current = Math.max(minAcceptedTurnIdRef.current, turn);
     playerRef.current?.stopTurn(turn);
     send({ type: "turn.interrupt", mode_epoch: epoch, turn_id: turn });
@@ -231,15 +234,16 @@ export default function App() {
   const interrupt = useCallback(() => {
     if (modeRef.current === "private" && !isControllerRef.current) return;
     const epoch = epochRef.current;
+    const bound = firstSpeech.boundTurn(epoch);
     if (firstSpeech.interrupt(epoch)) {
       performanceTrack.cancel();
-      stopWaitingTurn(epoch, Math.max(lastKnownTurnIdRef.current, playerRef.current?.currentTurnId ?? 0));
+      if (bound) stopWaitingTurn(epoch, bound.turn, bound.requestId);
       activeServerTurnRef.current = null;
       setTurnActive(false);
       window.clearTimeout(subtitleTimer.current);
       setLiveSubtitle("");
-    } else if (playerRef.current?.isPlaying) {
-      performanceTrack.manualInterrupt(epoch);
+    } else if (performanceTrack.manualInterrupt(epoch)) {
+      return;
     } else if (activeServerTurnRef.current && activeServerTurnRef.current.epoch === epoch) {
       // Inter-sentence synthesis gap: segment 1 ended before segment 2 PCM arrived and before turn.done.
       const tid = activeServerTurnRef.current.turnId;
@@ -294,9 +298,10 @@ export default function App() {
     playerRef.current?.stopActive(invalidatedFloor);
     clearPlaybackUi(true);
     playerRef.current?.unlock(true);
-    if (!send({ type: "user.message", text, mode_epoch: epoch })) return false;
+    const client_req_id = crypto.randomUUID();
+    if (!send({ type: "user.message", text, mode_epoch: epoch, client_req_id })) return false;
     finishObservation();
-    firstSpeech.start(epoch, invalidatedFloor);
+    firstSpeech.start(epoch, invalidatedFloor, client_req_id);
     performanceTrack.waitForSpeech();
     const mode = modeRef.current;
     setMessages((prev) => [...prev.slice(-199), { id: crypto.randomUUID(), role: "user", text, mode }]);
@@ -329,11 +334,24 @@ export default function App() {
     localSttReady.current = connected && health?.capabilities?.local_stt === true;
     if (!localSttReady.current) handsFree.stop();
   }, [connected, health, handsFree]);
+
+  const endObject = useCallback(() => {
+    const obs = observation.current;
+    if (!obs) return;
+    if (obs.turnId !== undefined && obs.epoch === epochRef.current && obs.turnId === lastKnownTurnIdRef.current
+        && obs.turnId > minAcceptedTurnIdRef.current) {
+      performanceTrack.stopTurn({ mode_epoch: obs.epoch, turn_id: obs.turnId });
+      minAcceptedTurnIdRef.current = obs.turnId;
+      clearPlaybackUi();
+    }
+    finishObservation();
+  }, [performanceTrack, clearPlaybackUi, finishObservation]);
+
   const manualInterrupt = useCallback(() => {
     handsFree.discardUtterance();
     interrupt();
-    if (observation.current?.manual) finishObservation();
-  }, [handsFree, interrupt, finishObservation]);
+    endObject();
+  }, [handsFree, interrupt, endObject]);
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !event.repeat && !event.isComposing) manualInterrupt();
@@ -362,18 +380,6 @@ export default function App() {
   }, [speech.holding, speech.transcribing]);
   const cancelSpeech = speech.cancel;
 
-  const endObject = useCallback(() => {
-    const obs = observation.current;
-    if (!obs) return;
-    if (obs.turnId !== undefined && obs.epoch === epochRef.current && obs.turnId === lastKnownTurnIdRef.current
-        && obs.turnId > minAcceptedTurnIdRef.current) {
-      performanceTrack.stopTurn({ mode_epoch: obs.epoch, turn_id: obs.turnId });
-      minAcceptedTurnIdRef.current = obs.turnId;
-      clearPlaybackUi();
-    }
-    finishObservation();
-  }, [performanceTrack, clearPlaybackUi, finishObservation]);
-
   const beginObject = useCallback((label: string, jpeg: string, manual = false) => {
     if (modeRef.current !== "private" || !isControllerRef.current) return;
     if (!manual && (observation.current?.manual || holdingSpeech.current || handsFree.busy || performanceTrack.waiting
@@ -383,6 +389,7 @@ export default function App() {
     const epoch = epochRef.current;
     const tag = { obs_id: id, mode_epoch: epoch, label };
     if (!send({ type: "obs.begin", ...tag, manual })) return;
+    setLooking(true);
     if (manual) {
       handsFree.discardUtterance();
       cancelSpeech();
@@ -392,7 +399,6 @@ export default function App() {
       clearPlaybackUi();
       performanceTrack.cancel();
       setTurnError("");
-      setLooking(true);
       photoTimer.current = window.setTimeout(() => {
         if (observation.current?.id !== id || epoch !== epochRef.current) return;
         endObject();
@@ -443,7 +449,22 @@ export default function App() {
     gazeRef.current = { x: calibrated.x, y: 0.05, leanIn: 0, glanceMode: "bystander" };
   }, [cancelSpeech, endObject, purgePrivateUi, send, performanceTrack, handsFree]);
 
-  const { videoRef, state: faceState, objectVisible, enabled: cameraEnabled, startCamera, stopCamera, clearCameraError, resetPrimaryLock, captureForReview } = useFacePresence({
+  const updateGaze = useCallback((frame: FaceFrame) => {
+    const calibration = calibrationRef.current;
+    if (frame.bystanderX !== null) {
+      const mapped = applyGazeCalibration(frame.bystanderX, 0.05, calibration);
+      gazeRef.current = { x: mapped.x, y: 0.05, leanIn: 0, glanceMode: "bystander" };
+    } else if (frame.object && observation.current && modeRef.current === "private") {
+      const mapped = applyGazeCalibration(frame.object.x, frame.object.y, calibration);
+      gazeRef.current = { ...mapped, leanIn: 0.85, glanceMode: "object" };
+    } else if (!observation.current) {
+      const mapped = applyGazeCalibration(frame.primaryX, frame.primaryY, calibration);
+      gazeRef.current = { ...mapped, leanIn: 0, glanceMode: "user" };
+    }
+  }, []);
+
+  const { videoRef, state: faceState, frameRef: faceFrame, objectVisible, enabled: cameraEnabled,
+    hasFreshSingleFace, startCamera, stopCamera, clearCameraError, resetPrimaryLock, captureForReview } = useFacePresence({
     modeRef,
     epochRef,
     mirrored,
@@ -451,33 +472,9 @@ export default function App() {
     onObjectBegin: beginObject,
     onObjectEnd: () => { if (!observation.current?.manual) endObject(); },
     onManualFrame: jpeg => beginObject("物品", jpeg, true),
+    onGazeSample: updateGaze,
   });
-
-  // Update gaze target smoothly from live webcam face coordinates (with optional 3-point calibration)
-  useEffect(() => {
-    if (faceState.bystanderX !== null) {
-      const mapped = applyGazeCalibration(faceState.bystanderX, 0.05, calibration);
-      gazeRef.current = {
-        ...gazeRef.current,
-        x: mapped.x,
-        y: 0.05,
-        leanIn: 0,
-        glanceMode: "bystander",
-      };
-    } else if (faceState.object && modeRef.current === "private") {
-      const mapped = applyGazeCalibration(faceState.object.x, faceState.object.y, calibration);
-      gazeRef.current = { ...mapped, leanIn: 0.85, glanceMode: "object" };
-    } else if (!observation.current) {
-      const mapped = applyGazeCalibration(faceState.primaryX, faceState.primaryY, calibration);
-      gazeRef.current = {
-        ...gazeRef.current,
-        x: mapped.x,
-        y: mapped.y,
-        leanIn: 0,
-        glanceMode: "user",
-      };
-    }
-  }, [faceState, calibration]);
+  useEffect(() => updateGaze(faceFrame.current), [faceFrame, calibration, updateGaze]);
 
   // Connect WebSocket & PCM Player
   const openSession = useCallback(() => {
@@ -650,7 +647,11 @@ export default function App() {
         modeRef.current = msg.mode;
         epochRef.current = msg.mode_epoch;
         player.syncEpoch(msg.mode_epoch);
-        if (nextIsCtrl || msg.mode === "public") stopWaitingTurn(msg.mode_epoch, msg.turn_id);
+        // Only the targeted request receipt can bind a turn from a general state snapshot.
+        if ((nextIsCtrl || msg.mode === "public") && typeof msg.client_req_id === "string" &&
+            !stopWaitingTurn(msg.mode_epoch, msg.turn_id, msg.client_req_id)) {
+          firstSpeech.trackTurn(msg.mode_epoch, msg.turn_id, msg.client_req_id);
+        }
         if (nextIsCtrl && msg.mode === "private" && memoryEpoch.current === msg.mode_epoch) {
           send({ type: "memory.list", mode_epoch: msg.mode_epoch });
         }
@@ -661,7 +662,7 @@ export default function App() {
         if (firstSpeech.onStage(msg, {
           epoch: epochRef.current, mode: modeRef.current, controller: isControllerRef.current,
           turnFloor: minAcceptedTurnIdRef.current, lastTurn: lastKnownTurnIdRef.current,
-        }, stopWaitingTurn)) {
+        }, stopWaitingTurn) && msg.turn_id > minAcceptedTurnIdRef.current) {
           lastKnownTurnIdRef.current = msg.turn_id;
           activeServerTurnRef.current = { epoch: msg.mode_epoch, turnId: msg.turn_id };
           setTurnActive(true);
@@ -683,7 +684,8 @@ export default function App() {
         return;
       }
       if (msg.type === "turn.interrupted") {
-        if (msg.mode_epoch === epochRef.current && performanceTrack.stopTurn(msg)) {
+        if (msg.mode_epoch === epochRef.current && msg.turn_id > minAcceptedTurnIdRef.current &&
+            msg.turn_id >= lastKnownTurnIdRef.current && performanceTrack.stopTurn(msg)) {
           minAcceptedTurnIdRef.current = Math.max(minAcceptedTurnIdRef.current, msg.turn_id);
           clearPlaybackUi();
         }
@@ -697,12 +699,16 @@ export default function App() {
         }
         return;
       }
+      let pendingSpeech = false;
       if (["segment.text", "segment.begin", "audio.chunk", "segment.end", "turn.done", "turn.error"].includes(msg.type)) {
         if (observation.current?.manual && !msg.obs_id) return;
         if (msg.mode !== modeRef.current || (msg.mode === "private" && !isControllerRef.current) ||
             !Number.isSafeInteger(msg.turn_id) || msg.turn_id <= minAcceptedTurnIdRef.current ||
             msg.turn_id < lastKnownTurnIdRef.current) return;
-        if (!msg.obs_id && stopWaitingTurn(msg.mode_epoch, msg.turn_id)) return;
+        if (!msg.obs_id) {
+          if (stopWaitingTurn(msg.mode_epoch, msg.turn_id, msg.client_req_id)) return;
+          pendingSpeech = firstSpeech.trackTurn(msg.mode_epoch, msg.turn_id, msg.client_req_id);
+        }
         lastKnownTurnIdRef.current = msg.turn_id;
         if (msg.obs_id && observation.current) observation.current.turnId = msg.turn_id;
         if (msg.obs_id) setLooking(false);
@@ -718,6 +724,10 @@ export default function App() {
           displaySubtitle(msg.text);
         }
       } else if (msg.type === "turn.done") {
+        if (pendingSpeech && !pendingSegmentsRef.current.size) {
+          firstSpeech.finish();
+          performanceTrack.listen();
+        }
         doneTurn = msg.turn_id;
         if (activeServerTurnRef.current?.turnId === msg.turn_id) {
           activeServerTurnRef.current = null;
@@ -732,10 +742,12 @@ export default function App() {
         }
         if (msg.source === "tts") {
           failedVoiceTurn = msg.turn_id;
-          player.stopActive(msg.turn_id);
-          pendingSegmentsRef.current.clear();
-          setSpeaking(false);
+        } else {
+          minAcceptedTurnIdRef.current = Math.max(minAcceptedTurnIdRef.current, msg.turn_id);
         }
+        player.stopActive(msg.turn_id);
+        pendingSegmentsRef.current.clear();
+        setSpeaking(false);
         performanceTrack.cancel();
         setTurnError(msg.message || (msg.source === "tts" ? "语音合成失败，已保留文字回复。" : "对话服务暂时不可用，请稍后再试。"));
         doneTurn = msg.turn_id;
@@ -846,11 +858,11 @@ export default function App() {
     : speech.browserSupported ? "" : "浏览器不支持语音识别，请使用文字";
   const idleVoiceHint = !canChat ? "" : !voiceReason && micReason ? "可开启免手对话，或使用文字。"
     : !micReason ? voiceReason : micReason;
-  const freshSingleFace = isFreshSingleFace(faceState);
+  const freshSingleFace = hasFreshSingleFace();
   const canResumePrivate = connected && isController && (cameraEnabled ? freshSingleFace : true);
 
   const handleResumePrivate = () => {
-    if (!canResumePrivate || (cameraEnabled && !isFreshSingleFace(faceState))) return;
+    if (!connected || !isControllerRef.current || (cameraEnabled && !hasFreshSingleFace())) return;
     playerRef.current?.unlock(true);
     send({ type: "resume.private", mode_epoch: epochRef.current });
   };
@@ -897,22 +909,23 @@ export default function App() {
   };
 
   const captureCalibrationPoint = () => {
-    if (!faceState.cameraOn || faceState.faceCount !== 1 || !faceState.primaryLocked || faceState.primaryLost || faceState.cameraStale) {
+    if (!hasFreshSingleFace()) {
       setCalError("请先打开摄像头，等待主脸稳定锁定后再记录。");
       return;
     }
+    const { primaryX, primaryY } = faceFrame.current;
     setCalError("");
     if (calStep === 0) {
-      setCalDraft({ leftX: faceState.primaryX });
+      setCalDraft({ leftX: primaryX });
       setCalStep(1);
     } else if (calStep === 1) {
-      setCalDraft((prev) => ({ ...prev, centerX: faceState.primaryX, centerY: faceState.primaryY }));
+      setCalDraft((prev) => ({ ...prev, centerX: primaryX, centerY: primaryY }));
       setCalStep(2);
     } else if (calStep === 2) {
       const candidate: GazeCalibration = {
         leftX: calDraft.leftX ?? -0.5,
         centerX: calDraft.centerX ?? 0,
-        rightX: faceState.primaryX,
+        rightX: primaryX,
         centerY: calDraft.centerY ?? 0,
       };
       if (!isValidCalibration(candidate)) {
@@ -937,7 +950,7 @@ export default function App() {
   };
 
   const cutSummary = summarizeCutLatencies(cutSamples);
-  const calibratedPrimary = applyGazeCalibration(faceState.primaryX, faceState.primaryY, calibration);
+  const calibratedPrimary = applyGazeCalibration(faceState.preview.x, faceState.preview.y, calibration);
 
   const readInteraction = useCallback(() => {
     const player = playerRef.current, mouth = player?.getMouthFrame();
@@ -983,7 +996,7 @@ export default function App() {
 
   return (
     <div
-      className="app-shell"
+      className={`app-shell theme-${vnTheme} scene-${sceneBg}${uiHidden ? " ui-hidden" : ""}`}
       onPointerDown={() => playerRef.current?.unlock(true)}
       onDragOver={(e) => e.preventDefault()}
       onDrop={(e) => {
@@ -1046,14 +1059,60 @@ export default function App() {
               </button>
             </>
           )}
+          <button type="button" className="vn-util-btn" onClick={() => setSceneBg((s) => (s === "room" ? "office" : s === "office" ? "studio" : "room"))}>
+            {sceneBg === "room" ? "场景：房间" : sceneBg === "office" ? "场景：办公室" : "场景：柔光"}
+          </button>
+          <button type="button" className="vn-util-btn" aria-expanded={logOpen} onClick={() => {
+            closeMemory();
+            setInspectOpen(false);
+            setLogOpen(!logOpen);
+          }}>回看</button>
+          <button type="button" className="vn-util-btn" onClick={() => {
+            setLogOpen(false);
+            closeMemory();
+            setInspectOpen(false);
+            setUiHidden(true);
+          }}>隐去界面</button>
           <button aria-expanded={inspectOpen} aria-controls="debug-drawer" onClick={() => {
             closeMemory();
+            setLogOpen(false);
             if (!inspectOpen && connected) void refreshHealth();
             setInspectOpen(!inspectOpen);
             if (inspectOpen) setCalStep(null);
           }}>演示与调试</button>
         </div>
       </header>
+
+      {uiHidden && (
+        <button type="button" className="vn-restore-btn" onClick={() => setUiHidden(false)}>
+          ✦ 恢复界面
+        </button>
+      )}
+
+      {logOpen && (
+        <div className="vn-log-backdrop" onClick={() => setLogOpen(false)}>
+          <aside className="vn-log-modal" aria-label="对话回看" onClick={(e) => e.stopPropagation()}>
+            <div className="vn-log-head">
+              <h2>✦ 对话回看 · BACKLOG</h2>
+              <button type="button" onClick={() => setLogOpen(false)}>关闭</button>
+            </div>
+            <div className="vn-log-body">
+              {visibleMessages.length === 0 ? (
+                <p className="vn-log-empty">还没有可回看的对话记录。</p>
+              ) : (
+                visibleMessages.map((m) => (
+                  <div key={`log-${m.id}`} className={`vn-log-entry ${m.role}`}>
+                    <div className="vn-log-speaker">
+                      {m.role === "user" ? "你" : snapshot.mode === "private" ? "✦ 鲸鲸" : "✦ 桌面伙伴"}
+                    </div>
+                    <div className="vn-log-text">{m.text}</div>
+                  </div>
+                ))
+              )}
+            </div>
+          </aside>
+        </div>
+      )}
 
       {memoryOpen && isController && snapshot.mode === "private" && (
         <aside className="inspect-panel memory-panel" id="private-memory" aria-label="记忆管理">
@@ -1081,7 +1140,7 @@ export default function App() {
             </strong>
             <span className="calibrate-meta">
               {faceState.cameraOn
-                ? `当前人脸 ${faceState.faceCount} · raw=(${faceState.primaryX}, ${faceState.primaryY})`
+                ? `当前人脸 ${faceState.faceCount} · raw=(${faceState.preview.x.toFixed(3)}, ${faceState.preview.y.toFixed(3)})`
                 : "摄像头未开启"}
             </span>
           </div>
@@ -1089,7 +1148,7 @@ export default function App() {
             <button
               type="button"
               className="primary-btn"
-              disabled={!faceState.cameraOn || faceState.faceCount !== 1 || !faceState.primaryLocked || faceState.primaryLost || faceState.cameraStale}
+              disabled={!freshSingleFace}
               onClick={captureCalibrationPoint}
             >
               记录此点
@@ -1124,7 +1183,13 @@ export default function App() {
             </> : <button disabled={!isController} onClick={() => sendMessage("咦，你们刚才在聊什么呀？")}>模拟室友追问“刚才聊什么”</button>}
           </fieldset>
           <fieldset disabled={!isController} className="drawer-actions">
-            <legend>镜头与角色</legend>
+            <legend>镜头、角色与场景</legend>
+              <button type="button" onClick={() => setSceneBg("room")} aria-pressed={sceneBg === "room"}>她的房间</button>
+              <button type="button" onClick={() => setSceneBg("office")} aria-pressed={sceneBg === "office"}>办公室</button>
+              <button type="button" onClick={() => setSceneBg("studio")} aria-pressed={sceneBg === "studio"}>纯色柔光</button>
+              <button type="button" onClick={() => setVnTheme((t) => (t === "dark" ? "light" : "dark"))}>
+                台词框：{vnTheme === "dark" ? "月夜磨砂" : "晨光浅色"}
+              </button>
               <button aria-pressed={mirrored} onClick={toggleMirrored}>镜像翻转：{mirrored ? "开" : "关"}</button>
               <button aria-pressed={calStep !== null || !!calibration} onClick={openCalibration}>
                 {calibration ? "视线已校准" : "视线校准"}
@@ -1203,6 +1268,11 @@ export default function App() {
                 : "（进入公开模式并提问后显示）"}
             </pre>
           </div>
+          <div className="credit-line">
+            <span>默认 VRM 模型：Seed-san © VirtualCast, Inc.</span>
+            <a href="https://vrm.dev/licenses/1.0/" target="_blank" rel="noreferrer">VRM License 1.0</a>
+            <a href="/ASSETS_CREDITS.md" target="_blank" rel="noreferrer">素材许可说明</a>
+          </div>
         </aside>
       )}
 
@@ -1220,24 +1290,40 @@ export default function App() {
         </div>}
       </div>
 
-      {/* Bottom interaction dock */}
-      <footer className="chat-dock">
-        <div className="chat-log" ref={chatLogRef} role="log" aria-label="聊天记录">
-          {visibleMessages.map((m) => (
-            <div key={m.id} className={`bubble ${m.role}`}>
-              <span className="bubble-role">{m.role === "user" ? "你" : "她"}</span>
-              <span>{m.text}</span>
+      {/* Bottom Galgame / Otome dialogue frame + independent sleek input bar */}
+      <footer className={`chat-dock mode-${snapshot.mode}`}>
+        <div className="vn-card">
+          <div className="vn-corner vn-corner-tl" aria-hidden="true" />
+          <div className="vn-corner vn-corner-br" aria-hidden="true" />
+          <div className="vn-header" aria-hidden="true">
+            <div className="vn-nameplate">
+              <span className="vn-diamond">✦</span>
+              <span className="vn-name">{snapshot.mode === "private" ? "鲸鲸" : "桌面伙伴"}</span>
+              <span className="vn-subname">{snapshot.mode === "private" ? "JINGJING" : "PUBLIC"}</span>
             </div>
-          ))}
+            <div className="vn-rule" />
+          </div>
+          <div className="chat-log" ref={chatLogRef} role="log" aria-label="聊天记录">
+            {visibleMessages.map((m) => (
+              <div key={m.id} className={`bubble ${m.role}`}>
+                <span className="bubble-role">
+                  {m.role === "user" ? "你" : snapshot.mode === "private" ? "鲸鲸" : "伙伴"}
+                </span>
+                <span className="bubble-text">{m.text}</span>
+              </div>
+            ))}
+          </div>
+          <span className="vn-caret" aria-hidden="true">▼</span>
         </div>
 
-        <form
-          className="chat-form"
-          onSubmit={(e) => {
-            e.preventDefault();
-            sendMessage();
-          }}
-        >
+        <div className="vn-input-strip">
+          <form
+            className="chat-form"
+            onSubmit={(e) => {
+              e.preventDefault();
+              sendMessage();
+            }}
+          >
           <input
             disabled={!canChat}
             value={input}
@@ -1290,21 +1376,17 @@ export default function App() {
             title={voiceReason || "使用本机麦克风和听写，开口可打断播报"} onClick={toggleHandsFree}>
             {voiceState === "off" ? "免手对话" : "关闭免手"}
           </button>
-          <button type="submit" className="primary-btn" disabled={!canChat}>
-            发送
-          </button>
-        </form>
-        <div className="conversation-status" role={turnError ? "alert" : "status"}>
-          {turnError || speech.error || (connected && !isController && snapshot.mode === "private" && snapshot.controller_online !== false
-            ? (snapshot.controller_online ? "另一标签页正在主控私聊。请切回原标签页，或关闭它后在这里接管。" : "正在确认主控状态。可先切回原标签页，原主控离线后可在这里接管。")
-            : audioBlocked ? "浏览器暂停了声音，点击页面即可继续播放。"
-            : voiceStatus || (speech.transcribing ? "正在本机听写…" : looking ? "正在看你展示的东西…"
-            : waitPhase === "preparing" && liveSubtitle ? waitText : idleVoiceHint))}
-        </div>
-        <div className="credit-line">
-          <span>默认 VRM 模型：Seed-san © VirtualCast, Inc.</span>
-          <a href="https://vrm.dev/licenses/1.0/" target="_blank" rel="noreferrer">VRM License 1.0</a>
-          <a href="/ASSETS_CREDITS.md" target="_blank" rel="noreferrer">素材许可说明</a>
+            <button type="submit" className="primary-btn" disabled={!canChat}>
+              发送
+            </button>
+          </form>
+          <div className="conversation-status" role={turnError ? "alert" : "status"}>
+            {turnError || speech.error || (connected && !isController && snapshot.mode === "private" && snapshot.controller_online !== false
+              ? (snapshot.controller_online ? "另一标签页正在主控私聊。请切回原标签页，或关闭它后在这里接管。" : "正在确认主控状态。可先切回原标签页，原主控离线后可在这里接管。")
+              : audioBlocked ? "浏览器暂停了声音，点击页面即可继续播放。"
+              : voiceStatus || (speech.transcribing ? "正在本机听写…" : looking ? "正在看你展示的东西…"
+              : waitPhase === "preparing" && liveSubtitle ? waitText : idleVoiceHint))}
+          </div>
         </div>
       </footer>
     </div>

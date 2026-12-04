@@ -209,6 +209,42 @@ def test_s1_6_and_s1_7_chinese_facts_and_forget_edge_cases(tmp_path: Path):
         pub.close()
 
 
+@pytest.mark.parametrize(("text", "question"), [
+    ("我为什么对海鲜过敏", True), ("租房预算几块钱", True), ("能不能记住我喜欢猫", True),
+    ("怎么去海淀区", True), ("有哪些偏好", True), ("有几个", True), ("能否记得", True),
+    ("住在海淀区呢。", False), ("预算呢", True), ("你呢", True), ("那他呢", True),
+    ("我不怎么喜欢薄荷", False),
+])
+def test_chinese_question_words_without_question_mark(text, question):
+    assert is_question_text(text) is question
+    if question:
+        assert extract_private_fact_ops(text, "question")[0] == []
+
+
+@pytest.mark.parametrize("text", ["忘记带钥匙", "忘了带伞", "删掉旧文件啦", "帮我删掉旧文件"])
+def test_everyday_actions_are_kept_for_the_chat_model(text):
+    assert split_private_forget_ops(text) == (None, text)
+
+
+@pytest.mark.parametrize("remainder", ["", "，我现在喜欢狗"])
+def test_forgetting_an_unsaved_name_writes_no_revoke(tmp_path: Path, remainder):
+    priv = DomainMemoryStore(tmp_path / "private.db")
+    pub = DomainMemoryStore(tmp_path / "public.db")
+    try:
+        s = PresenceSession(priv, pub)
+        assert s.start_user_turn("忘掉我叫张三" + remainder, s.mode_epoch) is not None
+        revoked = [r[0] for r in priv._conn.execute("SELECT slot_key FROM slot_events WHERE action='revoke'")]
+        assert "pref:identity:name" not in revoked
+        if remainder:
+            assert [(r["slot_key"], r["content"]) for r in priv.list_recent(10)] == [("pref:user_like:狗", "我喜欢狗")]
+        else:
+            assert revoked == []
+            assert s.last_forget_reply.startswith("没找到")
+    finally:
+        priv.close()
+        pub.close()
+
+
 def test_s1_8_multi_topic_search_and_observation_recall(tmp_path: Path):
     priv = DomainMemoryStore(tmp_path / "private.db")
     pub = DomainMemoryStore(tmp_path / "public.db")

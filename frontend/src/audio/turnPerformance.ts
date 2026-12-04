@@ -54,10 +54,9 @@ export class TurnPerformance {
     const player = this.player();
     const playing = player?.isPlaying === true;
     const playbackRms = playing ? (player?.getPlaybackRms?.() ?? 0) : 0;
-    // Raise barge-in floor during loud speaker playback so acoustic leakage cannot self-interrupt.
     this.vad.frame({
       ...scope, samples, sampleRate, probability: playing ? probability : 0, playing,
-      noiseCalibrated: playbackRms < 0.08,
+      noiseCalibrated: true, playbackRms,
     });
     return this.scope !== scope; // The scoped cancel callback retires the turn synchronously.
   }
@@ -203,7 +202,10 @@ export class TurnPerformance {
   }
 
   manualInterrupt(epoch: number) {
-    if (this.scope?.mode_epoch === epoch && this.player()?.isPlaying) this.vad.manualInterrupt(this.scope);
+    const scope = this.scope;
+    if (scope?.mode_epoch !== epoch || !this.player()?.isPlaying) return false;
+    this.vad.manualInterrupt(scope);
+    return this.scope !== scope;
   }
 
   stopTurn(scope: TurnScope) {

@@ -94,17 +94,19 @@ test("S1-12: VadInterruptController allows two short consonant gaps across sylla
   vad.begin(scope, { mode: "private", localVad: true, localAsr: true });
   const voiced = new Float32Array(320).fill(0.05);
   const gap = new Float32Array(320).fill(0.0001);
-  // 100ms voiced -> 60ms gap -> 100ms voiced -> 60ms gap -> 120ms voiced (total voiced=320ms, each gap=60ms <= 80ms)
+  // 80ms voiced -> 60ms gap -> 60ms voiced -> 60ms gap -> 60ms voiced.
   const feed = (samples, p, count) => {
     for (let i = 0; i < count; i++) {
       vad.frame({ ...scope, samples, sampleRate: 16000, playing: true, probability: p, noiseCalibrated: true });
     }
   };
-  feed(voiced, 0.95, 5);
+  feed(voiced, 0.95, 4);
   feed(gap, 0.1, 3);
-  feed(voiced, 0.95, 5);
+  feed(voiced, 0.95, 3);
   feed(gap, 0.1, 3);
-  feed(voiced, 0.95, 6);
+  feed(voiced, 0.95, 2);
+  assert.equal(fired.length, 0, "180ms of voice should remain below the threshold");
+  feed(voiced, 0.95, 1);
   assert.equal(fired.length, 1, "two separate <=80ms consonant gaps should allow multi-syllable barge-in");
 
   // High-pitched female F0 = 330Hz (lag ~48.5 at 16kHz)

@@ -52,7 +52,7 @@ self.onmessage = async ({ data }) => {
       for (const hit of detections) {
         const label = hit.categories?.[0]?.categoryName;
         if (!hit.boundingBox || !label) continue;
-        const shouldCrop = !croppedOne && (!face || nearFace(hit.boundingBox, face));
+        const shouldCrop = data.needCrop !== false && !croppedOne && !!face && nearFace(hit.boundingBox, face);
         const cropB64 = shouldCrop ? await cropBitmapJpeg(bitmap, hit.boundingBox).catch(() => undefined) : undefined;
         if (cropB64) croppedOne = true;
         hits.push({

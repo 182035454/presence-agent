@@ -436,18 +436,18 @@ class PresenceSession:
                 if getattr(self, "_suspended_prompted_epoch", None) == self.mode_epoch:
                     self.consume_suspended_private()
             owner_names = self.private_memory.budget_owner_names()
-            forget, remainder = split_private_forget_ops(text, owner_names)
-            had_existing_for_forget = False
+            forget, remainder = split_private_forget_ops(
+                text, owner_names, known_entity=self.private_memory.has_structured_forget_entity,
+            )
             if forget is None:
                 ops, _ = extract_private_fact_ops(text, event_id, owner_names=owner_names)
             else:
-                had_existing_for_forget = self.private_memory.forget_targets_exist(forget)
+                ops = [op for op in forget if self.private_memory.forget_target_exists(op)]
                 if remainder:
                     extra_ops, _ = extract_private_fact_ops(remainder, event_id, owner_names=owner_names)
-                    ops = [*forget, *extra_ops]
+                    ops.extend(extra_ops)
                     text = remainder
                 else:
-                    ops = forget
                     text = "用户请求管理已保存的记忆。"
             db_id = self.private_memory.apply_fact_ops(ops, event_id, user_turn=(next_id, text))
             if any(op[0] == "supersede" or (op[0] == "add" and len(op) > 3 and op[3]) for op in ops):
@@ -456,11 +456,7 @@ class PresenceSession:
                 if self.private_memory.has_private_revoke(event_id):
                     self.cancel_private_compaction()
                     if not remainder:
-                        forget_reply = (
-                            "好，我已经忘掉这条记忆了。"
-                            if had_existing_for_forget
-                            else "没找到能确定匹配的记忆，你可以在记忆管理里查看。"
-                        )
+                        forget_reply = "好，我已经忘掉这条记忆了。"
                 elif not remainder:
                     forget_reply = "没找到能确定匹配的记忆，你可以在记忆管理里查看。"
             history = self.private_history

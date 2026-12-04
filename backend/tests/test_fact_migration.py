@@ -81,6 +81,23 @@ def table(conn, name):
     return [tuple(r) for r in conn.execute("SELECT * FROM " + name + " ORDER BY 1,2")]
 
 
+@pytest.mark.parametrize(("slot", "identity", "name"), [
+    ("pref:identity:name", "我叫林晚", "林晚"),
+    ("pref:identity:nickname", "我的昵称是小晚", "小晚"),
+    ("pref:identity:roommate:name", "室友叫陆晨", "陆晨"),
+    ("pref:identity:roommate:nickname", "室友的昵称是小晨", "小晨"),
+])
+def test_old_identity_rows_normalize_named_budget_topics(tmp_path, slot, identity, name):
+    old_db(tmp_path, [old(slot, identity), old("pref:budget", f"{name}租房预算1800元")])
+    with opened(tmp_path) as s:  # Opening runs the private row migration on the pre-ledger SQLite schema.
+        store = s.private_memory
+        assert store.budget_owner_names() == (name,)
+        assert {(r["slot_key"], r["content"]) for r in store.list_recent(10)} == {
+            (slot, identity), ("pref:budget:租房", f"{name}租房预算1800元"),
+        }
+        assert [r.slot_key for r in store.search("租房预算多少？")] == ["pref:budget:租房"]
+
+
 def test_live_revoke_scrubs_gift_and_never_returns_in_prompt(tmp_path):
     with opened(tmp_path) as s:
         turn(s, "我对花生过敏所以别送我花生糖当生日礼物")

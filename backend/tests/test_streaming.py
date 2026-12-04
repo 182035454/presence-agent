@@ -80,6 +80,51 @@ def test_sse_continues_past_non_content_frames(monkeypatch, event):
     assert asyncio.run(run()) == "看到杯子了。"
 
 
+@pytest.mark.parametrize(("body", "tokens", "failure"), [
+    pytest.param(
+        b': wire-comment\n\ndata: :keepalive\n\ndata: {"choices":[{"delta":{"content":"one"}}]}\n\n'
+        b'data: heartbeat\n\ndata: :ok\n\ndata: {"choices":[{"delta":{"content":"two"}}]}\n\ndata: [DONE]\n\n',
+        ["one", "two"], None, id="non-json-heartbeats",
+    ),
+    pytest.param(
+        b'data: {"choices":[{"delta":{"content":"one"}}]}\n\n'
+        b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+        ["one"], None, id="finish-reason-without-done",
+    ),
+    pytest.param(b"data: heartbeat\n\ndata: [DONE]\n\n", [], ValueError, id="empty-stream"),
+    pytest.param(
+        b'data: {"choices":[{"delta":{"content":"one"}}]}\n\ndata: heartbeat\n\n',
+        ["one"], ValueError, id="missing-terminator",
+    ),
+    pytest.param(
+        b'data: {"choices":[{"delta":{"content":"one"}}]}\n\ndata: {"choices":[',
+        ["one"], json.JSONDecodeError, id="truncated-json",
+    ),
+])
+def test_sse_ignores_heartbeat_lines_but_reports_empty_or_truncated_replies(monkeypatch, body, tokens, failure):
+    client = httpx.AsyncClient
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, content=body))
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=transport, **kw))
+    adapter = ModelAdapters(Settings(provider_mode="local", chat_base_url="http://127.0.0.1:0/v1"))
+    received, stages = [], []
+
+    async def run():
+        async for token in adapter._chat_tokens(
+            [{"role": "user", "content": "test"}],
+            on_http_request=lambda _url, _payload, sent, stage, status, err: stages.append((sent, stage, status, err)),
+        ):
+            received.append(token)
+
+    if failure is None:
+        asyncio.run(run())
+        assert stages == [(True, "accepted", 200, None)]
+    else:
+        with pytest.raises(failure):
+            asyncio.run(run())
+        assert stages == [(True, "accepted", 200, None), (True, "stream_failed", 200, failure.__name__)]
+    assert received == tokens
+
+
 @pytest.mark.parametrize("mode", ["cloud", "local"])
 def test_first_audio_precedes_last_sse_token(mode, tmp_path, monkeypatch):
     async def run():
