@@ -19,7 +19,7 @@ const python = existsSync(projectPython) ? projectPython : "python";
 async function bundleApp() {
   // Bundle the real App directly in memory. No Vite config, dotenv, public assets or dev server.
   const { build } = await import("esbuild");
-  const [{ outputFiles }, css] = await Promise.all([
+  const [{ outputFiles }, css, worklet] = await Promise.all([
     build({
       entryPoints: [fixturePath("cases.mjs")], bundle: true, write: false,
       platform: "browser", format: "esm", jsx: "automatic", logLevel: "silent",
@@ -33,11 +33,12 @@ async function bundleApp() {
       }],
     }),
     readFile(new URL("../src/styles.css", import.meta.url)),
+    readFile(new URL("../src/audio/micFrames.worklet.js", import.meta.url)),
   ]);
-  return { js: outputFiles[0].contents, css };
+  return { js: outputFiles[0].contents, css, worklet };
 }
 
-async function runInBrowser({ js, css }, windowSize) {
+async function runInBrowser({ js, css, worklet }, windowSize) {
   const parent = await realpath(tmpdir());
   const scratch = await mkdtemp(join(parent, "presence-companion-flow-"));
   const data = join(scratch, "data");
@@ -56,6 +57,8 @@ async function runInBrowser({ js, css }, windowSize) {
     if (req.method === "GET" && req.url === "/") res.writeHead(200, { ...headers, "content-type": "text/html; charset=utf-8" }).end(html);
     else if (req.method === "GET" && req.url === "/style.css") res.writeHead(200, { "content-type": "text/css" }).end(css);
     else if (req.method === "GET" && req.url === "/cases.js") res.writeHead(200, { "content-type": "text/javascript" }).end(js);
+    else if (req.method === "GET" && req.url === "/micFrames.worklet.js?no-inline")
+      res.writeHead(200, { "content-type": "text/javascript" }).end(worklet);
     else if (req.method === "POST" && req.url === "/results") {
       try {
         let body = "";

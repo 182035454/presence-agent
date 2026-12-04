@@ -23,6 +23,8 @@ export class TurnPerformance {
   private audio?: number;
   private readonly player: () => PcmPlayer | null;
   private readonly vad: VadInterruptController;
+  private localVad = false;
+  private localAsr = false;
 
   constructor(player: () => PcmPlayer | null, onInterrupt: (event: InterruptEvent) => void) {
     this.player = player;
@@ -36,6 +38,22 @@ export class TurnPerformance {
     this.actor = actor;
     if (this.scope) actor?.beginTurn(this.scope.mode_epoch, this.scope.turn_id);
     if (this.waiting) actor?.waitForSpeech();
+  }
+
+  setMicCapabilities(localVad: boolean, localAsr: boolean) {
+    if (this.localVad === localVad && this.localAsr === localAsr) return;
+    this.localVad = localVad;
+    this.localAsr = localAsr;
+    if (!localVad) this.player()?.clearEchoReference?.();
+    if (this.scope) this.vad.begin(this.scope, { mode: this.mode, localVad, localAsr });
+  }
+
+  feedMicFrame(samples: Float32Array, sampleRate: number, probability: number): boolean {
+    const scope = this.scope;
+    if (!this.localVad || !this.localAsr || !scope) return false;
+    const playing = this.player()?.isPlaying === true;
+    this.vad.frame({ ...scope, samples, sampleRate, probability: playing ? probability : 0, playing, noiseCalibrated: true });
+    return this.scope !== scope; // The scoped cancel callback retires the turn synchronously.
   }
 
   waitForSpeech() {
@@ -114,7 +132,7 @@ export class TurnPerformance {
       }
       this.scope = scope;
       this.lastStart = -Infinity;
-      this.vad.begin(scope, { mode, localVad: false, localAsr: false });
+      this.vad.begin(scope, { mode, localVad: this.localVad, localAsr: this.localAsr });
       this.actor?.beginTurn(scope.mode_epoch, scope.turn_id);
       if (this.waiting) {
         this.onset = startTime;

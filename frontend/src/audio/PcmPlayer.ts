@@ -1,4 +1,5 @@
 import { LipSyncEngine, type MouthFrame } from "./lipSyncEngine.ts";
+import { PlaybackEcho } from "./playbackEcho.ts";
 
 const SAMPLE_RATE = 24000;
 const FADE_SECONDS = 0.02;
@@ -22,6 +23,7 @@ interface ActiveSource {
 export class PcmPlayer {
   private ctx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
+  private echo: { node: AnalyserNode; window: Float32Array<ArrayBuffer>; matcher: PlaybackEcho } | null = null;
   private analyserData: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(256));
   private turnGain: GainNode | null = null;
 
@@ -354,14 +356,15 @@ export class PcmPlayer {
     };
   }
 
-  public unlock(): void {
-    if (this.ctx?.state === "suspended") {
+  public unlock(prime = false): void {
+    if (this.ctx?.state === "suspended" || (prime && !this.ctx && typeof AudioContext === "function")) {
       this.ensureContext();
     }
   }
 
   public dispose(): void {
     this.instantPrivacyCutoff();
+    this.clearEchoReference();
     const ctx = this.ctx;
     this.ctx = null;
     this.analyser = null;
@@ -395,6 +398,26 @@ export class PcmPlayer {
 
   get isPlaying(): boolean {
     return this.ctx?.state === "running" && this.activeSources.length > 0;
+  }
+
+  isPlaybackEcho(input: Float32Array): boolean {
+    if (!this.ctx || !this.analyser || typeof this.analyser.getFloatTimeDomainData !== "function") return false;
+    if (!this.echo) {
+      const node = this.ctx.createAnalyser();
+      node.fftSize = Math.min(32768, 2 ** Math.ceil(Math.log2(this.ctx.sampleRate * .26)));
+      this.analyser.connect(node); // Analysis-only branch. No second speaker output.
+      this.echo = { node, window: new Float32Array(node.fftSize), matcher: new PlaybackEcho() };
+    }
+    this.echo.node.getFloatTimeDomainData(this.echo.window);
+    return this.echo.matcher.matches(input, this.echo.window, this.ctx.sampleRate);
+  }
+
+  clearEchoReference() {
+    if (!this.echo) return;
+    this.analyser?.disconnect(this.echo.node);
+    this.echo.window.fill(0);
+    this.echo.matcher.clear();
+    this.echo = null;
   }
 
   /** Normalized post-gain audio amplitude [0..1] for mouth lip-sync */

@@ -6,6 +6,7 @@ from contextlib import aclosing
 import hmac
 import json
 import logging
+import secrets
 import httpx
 from time import perf_counter
 from uuid import uuid4
@@ -40,6 +41,8 @@ adapters = ModelAdapters(settings)
 
 # Process-wide connection registry so a privacy.cut in any tab immediately stops all tabs
 _connected_clients: dict[str, WebSocket] = {}
+# Per-tab public listening credentials never enter storage or shared snapshots.
+_public_stt_grants: dict[str, tuple[int, bool, str]] = {}
 _active_reply_tasks: set[asyncio.Task[None]] = set()
 _active_vision_tasks: dict[str, asyncio.Task[None]] = {}
 
@@ -56,6 +59,7 @@ def _mode_state_message(
     *,
     is_controller: bool | None = None,
     control_token: str | None = None,
+    connection_id: str | None = None,
 ) -> dict[str, object]:
     # Never include raw private chat text in broadcast or general mode.state snapshots
     clean_snap = dict(snap)
@@ -71,6 +75,17 @@ def _mode_state_message(
         msg["is_controller"] = is_controller
     if control_token is not None:
         msg["control_token"] = control_token
+    if connection_id is not None:
+        client = _connected_clients.get(connection_id)
+        if snap.get("mode") == "public" and client is not None and _is_loopback_client(client):
+            scope = (session.mode_epoch, session.is_controller(connection_id))
+            grant = _public_stt_grants.get(connection_id)
+            if grant is None or grant[:2] != scope:
+                grant = (*scope, connection_id + "." + secrets.token_urlsafe(32))
+                _public_stt_grants[connection_id] = grant
+            msg["public_stt_token"] = grant[2]
+        else:
+            _public_stt_grants.pop(connection_id, None)
     return msg
 
 
@@ -99,7 +114,7 @@ async def _broadcast_mode_state(snap: dict[str, object], fallback_ws: WebSocket 
         if client is fallback_ws:
             sent_to_fallback = True
         try:
-            await client.send_json(_mode_state_message(snap, is_controller=session.is_controller(cid)))
+            await client.send_json(_mode_state_message(snap, is_controller=session.is_controller(cid), connection_id=cid))
         except Exception:
             pass
     if fallback_ws is not None and not sent_to_fallback:
@@ -154,12 +169,22 @@ async def transcribe(request: Request):
         raise HTTPException(status_code=403, detail="Local controller required")
     conn_id = session.active_controller_conn_id
     epoch = session.mode_epoch
+    modes = request.query_params.getlist("mode")
+    public = modes == ["public"]
 
     def authorized(token: str, requested_epoch: int) -> bool:
-        return (session.mode == "private" and session.mode_epoch == epoch == requested_epoch
+        if session.mode_epoch != epoch or requested_epoch != epoch:
+            return False
+        if public and session.mode == "public":
+            sender = token.partition(".")[0]
+            grant = _public_stt_grants.get(sender)
+            return (grant is not None and sender in _connected_clients
+                    and grant[:2] == (epoch, session.is_controller(sender))
+                    and hmac.compare_digest(token, grant[2]))
+        return (modes in ([], ["private"]) and session.mode == "private"
                 and conn_id in _connected_clients and session.controller_token_matches(conn_id, token))
 
-    return await handle_local_stt(request, settings, authorize=authorized, default_epoch=epoch)
+    return await handle_local_stt(request, settings, authorize=authorized, default_epoch=None if public else epoch)
 
 
 @app.get("/api/inspect")
@@ -509,13 +534,14 @@ async def websocket_endpoint(ws: WebSocket) -> None:
 
     is_ctrl = _is_controller_conn(conn_id)
     local_active_task: asyncio.Task[None] | None = None
+    public_reply: tuple[int, int] | None = None
     speaking_obs: str | None = None
     local_vision_tasks: dict[str, asyncio.Task[None]] = {}
 
     try:
         await ws.send_json(
             _mode_state_message(session.state_snapshot(), is_controller=is_ctrl,
-                                control_token=issued_token if is_ctrl else None)
+                                control_token=issued_token if is_ctrl else None, connection_id=conn_id)
         )
         while True:
             msg = await ws.receive_json()
@@ -632,10 +658,11 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     await ws.send_json(_mode_state_message(session.state_snapshot(), is_controller=_is_controller_conn(conn_id)))
 
             elif msg_type == "turn.interrupt":
-                if not _is_controller_conn(conn_id):
+                interrupted = _safe_int(msg.get("turn_id"), 0)
+                own_public_reply = session.mode == "public" and public_reply == (epoch, interrupted)
+                if not _is_controller_conn(conn_id) and not own_public_reply:
                     await ws.send_json({"type": "control.denied", "action": msg_type, "mode_epoch": session.mode_epoch})
                     continue
-                interrupted = _safe_int(msg.get("turn_id"), 0)
                 if not session.is_active_turn(interrupted, epoch):
                     continue
                 # Retire the old tag before yielding. start_reply_turn clears only pending
@@ -681,6 +708,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 # Snapshot mode, epoch, and messages atomically BEFORE any await
                 turn_mode = session.mode
                 turn_epoch = session.mode_epoch
+                public_reply = (turn_epoch, turn_id) if turn_mode == "public" else None
                 forget_reply = session.last_forget_reply
                 messages = [] if forget_reply else session.build_chat_messages(text)
                 session.schedule_summary(adapters.summarize_private)
@@ -825,6 +853,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
         if was_controller:
             session.playback_stopped()
         _connected_clients.pop(conn_id, None)
+        _public_stt_grants.pop(conn_id, None)
         # Release active conn binding while keeping persisted controller_token_hash in SQLite
         session.release_controller_connection(conn_id)
         session.end_observations_for_connection(conn_id)

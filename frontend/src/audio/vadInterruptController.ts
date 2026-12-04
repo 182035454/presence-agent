@@ -16,8 +16,16 @@ export interface VadFrame extends TurnScope {
   sampleRate: number
   playing: boolean
   probability?: number
+  noiseCalibrated?: boolean
 }
 export type InterruptEvent = TurnScope & { type: 'turn.interrupt' }
+
+// A noise-calibrated local probability already checks signal-to-noise ratio.
+// Keep the higher absolute floor for callers supplying uncalibrated probabilities.
+export function confidentMicVoice(rms: number, probability: number, playing: boolean, calibrated = false): boolean {
+  const floor = calibrated ? (playing ? 0.0035 : 0.002) : (playing ? 0.022 : 0.009)
+  return probability <= 1 && probability >= (playing ? 0.88 : 0.67) && rms >= floor
+}
 
 export class VadInterruptController {
   private scope?: TurnScope
@@ -25,6 +33,7 @@ export class VadInterruptController {
   private manualOnly = true
   private fired = false
   private voicedMs = 0
+  private gapMs = 0
   private playing?: boolean
   private readonly cancel: (e: InterruptEvent) => void
 
@@ -35,7 +44,7 @@ export class VadInterruptController {
   begin(scope: TurnScope, capabilities: LocalSpeechCapabilities): 'manual' | 'voice' {
     if (!this.matches(scope)) this.fired = false
     this.scope = {...scope}
-    this.voicedMs = 0
+    this.voicedMs = this.gapMs = 0
     this.playing = undefined
     this.privateMode = capabilities.mode === 'private'
     // In private mode losing either local model leaves push-button / typed input only.
@@ -46,7 +55,7 @@ export class VadInterruptController {
   end(scope: TurnScope): void {
     if (this.matches(scope)) {
       this.scope = undefined
-      this.voicedMs = 0
+      this.voicedMs = this.gapMs = 0
     }
   }
 
@@ -64,10 +73,10 @@ export class VadInterruptController {
     if (this.manualOnly || this.fired || !this.matches(f)) return
     const ms = 1000 * f.samples.length / f.sampleRate
     if (!(ms > 0 && ms <= 100)) {
-      this.voicedMs = 0
+      this.voicedMs = this.gapMs = 0
       return
     }
-    if (this.playing !== f.playing) this.voicedMs = 0
+    if (this.playing !== f.playing) this.voicedMs = this.gapMs = 0
     this.playing = f.playing
     let power = 0
     for (const x of f.samples) power += x * x
@@ -75,8 +84,16 @@ export class VadInterruptController {
     const p = f.probability
     const voiced = p === undefined
       ? !this.privateMode && rms >= (f.playing ? 0.085 : 0.032)
-      : p <= 1 && p >= (f.playing ? 0.88 : 0.67) && rms >= (f.playing ? 0.022 : 0.009)
-    this.voicedMs = Number.isFinite(rms) && voiced ? this.voicedMs + ms : 0
+      : confidentMicVoice(rms, p, f.playing, f.noiseCalibrated)
+    if (Number.isFinite(rms) && voiced) {
+      this.voicedMs += ms
+    } else if (f.noiseCalibrated && f.playing && this.voicedMs > 0 && this.gapMs + ms <= 80) {
+      // A brief stop consonant does not erase the syllable. Gaps never count as
+      // voice; 300 ms of positive evidence must fit inside at most 380 ms.
+      this.gapMs += ms
+    } else {
+      this.voicedMs = this.gapMs = 0
+    }
     if (this.voicedMs >= (f.playing ? 300 : 140)) this.manualInterrupt(f)
   }
 }

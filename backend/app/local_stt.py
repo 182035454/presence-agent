@@ -1,4 +1,4 @@
-"""Private, in-memory WAV transcription via a configured loopback gate."""
+"""In-memory WAV transcription via a configured loopback gate."""
 from __future__ import annotations
 
 import asyncio
@@ -94,9 +94,9 @@ async def _transcribe(base: SplitResult, cfg: Settings, audio: BytesIO) -> str:
             finally:
                 body.clear()
     text = result.get("text") if isinstance(result, dict) and "error" not in result else None
-    if not isinstance(text, str) or not text.strip() or len(text) > 8192:
+    if not isinstance(text, str) or len(text) > 8192:
         raise ValueError("invalid stt result")
-    text = text.strip()
+    text = text.strip()  # A successful empty transcript means no speech; keep the microphone listening.
     text.encode("utf-8")  # Reject unpaired JSON surrogates before rendering a response.
     return text
 
@@ -104,7 +104,7 @@ async def _transcribe(base: SplitResult, cfg: Settings, audio: BytesIO) -> str:
 async def handle_local_stt(
     request: Request, cfg: Settings, *, authorize: Callable[[str, int], bool], default_epoch: int | None = None,
 ) -> JSONResponse:
-    """Caller checks peer/origin; authorize must recheck the same controller and private epoch."""
+    """Caller checks peer/origin. Recheck the same authorized connection, role and mode epoch until delivery."""
     tokens = request.headers.getlist("x-control-token")
     if (len(tokens) != 1 or not 0 < len(tokens[0]) <= 256 or not tokens[0].isascii()
             or not all(32 < ord(c) < 127 for c in tokens[0])):

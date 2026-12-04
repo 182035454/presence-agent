@@ -1,5 +1,6 @@
 import { act } from "react";
 import { check, host, providerHealth, report, state, withApp } from "./browser-fixture.jsx";
+import { WavRecorder } from "../../../src/audio/WavRecorder.ts";
 
 const select = selector => host.querySelector(selector);
 const chat = () => select('[role="log"], .chat-log')?.innerText ?? "";
@@ -491,6 +492,55 @@ const cases = [
 ];
 
 const results = [];
+// Exercise the shipping AudioWorklet in Edge's real audio rendering thread. The
+// browser permissions policy blocks physical devices; only this buffer can enter.
+async function nativeMicFrames() {
+  const NativeContext = window.AudioContext;
+  const media = navigator.mediaDevices;
+  const previous = Object.getOwnPropertyDescriptor(media, "getUserMedia");
+  const recorder = new WavRecorder();
+  let rendering, stops = 0, samples = 0, error;
+  const track = { stop() { stops++; } };
+  const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+  const received = [];
+  try {
+    Object.defineProperty(media, "getUserMedia", {configurable:true, value: async () => stream});
+    window.AudioContext = class extends OfflineAudioContext {
+      constructor() { super(1, 44100, 44100); rendering = this; }
+      get state() { return "running"; }
+      close() { return Promise.resolve(); }
+      createScriptProcessor() { throw Error("worklet fallback"); }
+      createMediaStreamSource(s) {
+        check(s === stream, "Unexpected microphone source");
+        const source = this.createBufferSource();
+        source.buffer = this.createBuffer(1, 44100, 44100);
+        source.buffer.getChannelData(0).fill(.25);
+        source.start();
+        return source;
+      }
+    };
+    await recorder.start(() => {}, reason => { error = reason; }, pcm => {
+      received.push(pcm); samples += pcm.length;
+    });
+    check(!error, "AudioWorklet did not load: " + error);
+    const silentOutput = await rendering.startRendering();
+    // The render thread can post the last block just after startRendering resolves.
+    for (let n = 0; n < 40 && samples < 16000; n++) await new Promise(r => setTimeout(r, 10));
+    check(samples === 16000 && received.length === 50, "Lost render-thread samples: " + samples);
+    check(received.every(frame => frame.length === 320 && frame.every(x => Math.abs(x-.25)<1e-5)), "Corrupt resampling across render quanta");
+    check(silentOutput.getChannelData(0).every(x => x === 0), "Microphone leaked to audio destination");
+    recorder.cancel();
+    check(stops === 1, "Microphone track did not close");
+    return "44.1 kHz → 50 × 320 samples at 16 kHz; speaker output zero";
+  } finally {
+    recorder.cancel();
+    window.AudioContext = NativeContext;
+    if (previous) Object.defineProperty(media, "getUserMedia", previous);
+    else delete media.getUserMedia;
+  }
+}
+try { results.push({ name: "真实 AudioWorklet 连续采集、跨帧重采样且零监听外放", detail: await nativeMicFrames() }); }
+catch (error) { results.push({ name: "真实 AudioWorklet 连续采集、跨帧重采样且零监听外放", error: String(error?.message ?? error) }); }
 for (const [name, run, options] of cases) {
   try { results.push({ name, detail: await withApp(run, options) }); }
   catch (error) { results.push({ name, error: String(error?.message ?? error) }); }

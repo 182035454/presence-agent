@@ -1,49 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { act } from 'react';
-import { loadFlows, mountApp, renderFlow, speechDevice } from './fixtures/camera-speech-app.mjs';
+import { audioDevice, loadFlows, mountApp, renderFlow, speechDevice } from './fixtures/camera-speech-app.mjs';
 
 const { App, useHoldSpeech } = await loadFlows();
-
-function audioDevice() {
-  const permission = Promise.withResolvers();
-  const track = Object.assign(new EventTarget(), { stops: 0, stop() { this.stops++; } });
-  const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
-  const microphone = { requests: 0, contexts: [], track, stream, permission };
-  class Node {
-    connect(next) { return next; }
-    disconnect() {}
-  }
-  class AudioContext {
-    state = 'running';
-    sampleRate = 48000;
-    destination = new Node();
-    constructor() { microphone.contexts.push(this); }
-    createMediaStreamSource(s) { assert.equal(s, stream); return new Node(); }
-    createScriptProcessor() { return this.processor = new Node(); }
-    createGain() { return Object.assign(new Node(), { gain: { value: 1 } }); }
-    async resume() { this.state = 'running'; }
-    async close() { this.state = 'closed'; }
-    frame(channels) {
-      const buffer = {
-        length: channels[0].length, numberOfChannels: channels.length, sampleRate: this.sampleRate,
-        getChannelData: i => channels[i],
-      };
-      this.processor.onaudioprocess?.({ inputBuffer: buffer,
-        outputBuffer: { getChannelData: () => new Float32Array(buffer.length) } });
-    }
-  }
-  microphone.install = (host = '127.0.0.1') => {
-    window.location = new URL('https://' + host + '/');
-    window.AudioContext = AudioContext;
-    navigator.mediaDevices.getUserMedia = async constraints => {
-      assert.ok(constraints.audio);
-      microphone.requests++;
-      return permission.promise;
-    };
-  };
-  return microphone;
-}
 
 async function holdFixture(t, { ready = true, device, host } = {}) {
   const mic = audioDevice(), reply = Promise.withResolvers();

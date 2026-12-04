@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { hasLocalChinese, HoldSpeech, speechRecognizer } from "./HoldSpeech";
-import { canRecordWav, WavRecorder } from "./WavRecorder";
+import { canRecordWav, postLocalWav, WavRecorder } from "./WavRecorder";
 
 export interface LocalSttOptions {
   localSttReady: boolean;
@@ -112,11 +112,8 @@ export function useHoldSpeech(onSend: (text: string, epoch: number) => void, loc
 
   async function transcribe(press: LocalPress) {
     try {
-      const response = await fetch(`/api/stt/transcribe?mode_epoch=${press.epoch}`, {
-        method: "POST", headers: { "Content-Type": "audio/wav", "X-Control-Token": press.token },
-        body: press.audio, signal: press.abort.signal, credentials: "omit",
-        mode: "same-origin", redirect: "error", cache: "no-store",
-      });
+      if (!press.audio) return;
+      const response = await postLocalWav(press.audio, press.epoch, press.token, press.abort.signal);
       if (local.current !== press) return;
       if (!response.ok) throw new Error();
       const result = await response.json();

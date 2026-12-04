@@ -9,6 +9,7 @@ import wave
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 from starlette.applications import Starlette
 from starlette.routing import Route
 
@@ -112,6 +113,19 @@ def test_authorized_wav_goes_only_to_the_local_gate_and_returns_text(cfg, monkey
         assert result.status_code == 200
         assert result.json() == {"text": "你好", "mode_epoch": 7}
         assert result.headers.get("cache-control") == "no-store"
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("empty", ["", " \t\r\n"])
+def test_successful_no_speech_does_not_surface_as_an_unavailable_whisper(cfg, monkeypatch, empty):
+    upstream(monkeypatch, lambda req: httpx.Response(200, json={"text": empty}))
+
+    async def check():
+        async with client(handler_app(cfg)) as api:
+            result = await api.post(PATH, content=wav(), headers=HEADERS)
+        assert result.status_code == 200
+        assert result.json() == {"text": "", "mode_epoch": 7}
 
     asyncio.run(check())
 
@@ -419,3 +433,45 @@ def test_main_rejects_unauthorized_stt_before_reading_audio(peer, extra):
         assert "text" not in result.json()
 
     asyncio.run(check())
+
+
+def test_public_hands_free_grant_is_bound_to_live_socket_mode_and_epoch(cfg, monkeypatch, tmp_path):
+    from contextlib import closing
+    from app.memory import DomainMemoryStore
+    from app.state import PresenceSession
+
+    calls = []
+    def gate(request):
+        calls.append(request.url.path)
+        assert "X-Control-Token" not in request.headers
+        return httpx.Response(200, json={"text": "听到了"})
+
+    upstream(monkeypatch, gate)
+    monkeypatch.setattr(main, "settings", cfg)
+    monkeypatch.setattr(main, "_connected_clients", {})
+    with closing(DomainMemoryStore(tmp_path / "p.db")) as private, closing(DomainMemoryStore(tmp_path / "u.db")) as public:
+        monkeypatch.setattr(main, "session", PresenceSession(private, public))
+        with TestClient(main.app) as api, api.websocket_connect("/ws") as owner:
+            first = owner.receive_json()
+            assert "public_stt_token" not in first
+            owner.send_json({"type": "privacy.cut", "mode_epoch": first["mode_epoch"]})
+            public_state = owner.receive_json()
+            epoch = public_state["mode_epoch"]
+            url = f"{ROUTE}?mode=public&mode_epoch={epoch}"
+            def post(token, path=url):
+                return api.post(path, headers={**HEADERS, "X-Control-Token": token}, content=wav())
+            with api.websocket_connect("/ws") as guest:
+                observer = guest.receive_json()
+                grant = observer["public_stt_token"]
+                assert not observer["is_controller"] and grant != public_state["public_stt_token"]
+                assert post(first["control_token"]).status_code == 403
+                assert post(grant, f"{ROUTE}?mode_epoch={epoch}").status_code == 403
+                assert post(grant, f"{ROUTE}?mode=public&mode_epoch={epoch+1}").status_code == 403
+                assert post(grant).json() == {"text": "听到了", "mode_epoch": epoch}
+            assert post(grant).status_code == 403
+            owner.send_json({"type": "resume.private", "mode_epoch": epoch})
+            resumed = owner.receive_json()
+            assert resumed["mode"] == "private" and "public_stt_token" not in resumed
+            assert post(public_state["public_stt_token"]).status_code == 403
+            assert post(public_state["public_stt_token"], f"{ROUTE}?mode_epoch={resumed['mode_epoch']}").status_code == 403
+            assert calls == ["/v1/audio/transcriptions"]

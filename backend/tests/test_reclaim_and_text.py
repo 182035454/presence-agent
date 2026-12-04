@@ -118,6 +118,34 @@ def spoken(store):
     return [(row.turn_id, row.text) for row in store.load_recent_turns() if row.role == "assistant"]
 
 
+def test_public_observer_can_barge_only_into_its_own_current_public_reply(backend, monkeypatch):
+    async def waiting_reply(*args, **kwargs):
+        await asyncio.Event().wait()
+        yield "fixture"
+
+    monkeypatch.setattr(backend.adapters, "generate_reply", waiting_reply)
+
+    async def run():
+        async with loopback() as address, tab(address) as (owner, _), tab(address) as (peer, _), tab(address) as (other, _):
+            await send(owner, "privacy.cut", mode_epoch=1)
+            await through(peer, "mode.state", mode="public")
+            await through(other, "mode.state", mode="public")
+            await send(peer, "user.message", mode_epoch=2, text="公开发言")
+            current = (await through(peer, "mode.state", mode_epoch=2))[-1]["turn_id"]
+            await send(other, "turn.interrupt", mode_epoch=2, turn_id=current)
+            await through(other, "control.denied", action="turn.interrupt")
+            assert backend.session.is_active_turn(current, 2)
+            await send(peer, "turn.interrupt", mode_epoch=2, turn_id=current)
+            await through(peer, "turn.interrupted", mode_epoch=2, turn_id=current)
+            assert not backend.session.is_active_turn(current, 2)
+            await send(owner, "resume.private", mode_epoch=2)
+            await through(peer, "mode.state", mode="private")
+            await send(peer, "turn.interrupt", mode_epoch=3, turn_id=backend.session.turn_id)
+            await through(peer, "control.denied", action="turn.interrupt")
+
+    asyncio.run(run())
+
+
 def test_private_memory_management_is_unicast_and_epoch_bound(backend):
     store = backend.private_memory
     backend.session.start_user_turn("我喜欢薄荷茶", 1)
@@ -269,8 +297,11 @@ def test_real_controller_binding_guards_http_audio_through_cut_disconnect_and_re
         monkeypatch.setattr(local_stt, "_transcribe", transcribe)
         async with loopback() as address, tab(address) as (owner, first), tab(address) as (peer, _), \
                 httpx.AsyncClient(base_url=f"http://{address}", trust_env=False) as http:
-            async def upload(token, epoch):
-                return await http.post("/api/stt/transcribe", params={"mode_epoch": epoch}, content=audio,
+            async def upload(token, epoch, mode=None):
+                params = {"mode_epoch": epoch}
+                if mode:
+                    params["mode"] = mode
+                return await http.post("/api/stt/transcribe", params=params, content=audio,
                                        headers={"X-Control-Token": token, "Content-Type": "audio/wav", "Origin": ORIGIN})
             token = first["control_token"]
             assert (await upload("invalid", 1)).status_code == 403 and not calls
@@ -282,8 +313,16 @@ def test_real_controller_binding_guards_http_audio_through_cut_disconnect_and_re
             response = await pending
             assert response.status_code == 409 and "转写" not in response.text
             assert (await upload(token, 2)).status_code == 403
+            grant = (await through(peer, "mode.state", mode="public"))[-1]["public_stt_token"]
+            entered.clear()
+            finish.clear()
+            public_upload = asyncio.create_task(upload(grant, 2, "public"))
+            await asyncio.wait_for(entered.wait(), 2)
             await send(owner, "resume.private", mode_epoch=2)
             await through(owner, "mode.state", mode_epoch=3)
+            finish.set()
+            expired = await public_upload
+            assert expired.status_code == 409 and "转写" not in expired.text
             assert (await upload(token, 1)).status_code == 403
             assert (await upload(token, 3)).json()["text"] == "隔离测试转写"
             await owner.close()
@@ -293,7 +332,7 @@ def test_real_controller_binding_guards_http_audio_through_cut_disconnect_and_re
             renewed = (await through(peer, "control.granted"))[-1]["control_token"]
             assert (await upload(token, 3)).status_code == 403
             assert (await upload(renewed, 3)).json()["text"] == "隔离测试转写"
-            assert len(calls) == 3
+            assert len(calls) == 4
             assert "转写" not in json.dumps(await inspect_state(address), ensure_ascii=False)
     asyncio.run(run())
 

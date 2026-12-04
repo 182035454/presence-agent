@@ -135,6 +135,7 @@ export async function renderFlow(t, useFlow, { Recognizer, install } = {}) {
   return {
     current: () => current, video,
     open() { socket.readyState = MemorySocket.OPEN; socket.onopen(); },
+    disconnect() { socket.close(); socket.onclose(); },
     receive(message) { socket.onmessage({ data: JSON.stringify(message) }); },
     messages: type => sent.filter(message => message.type === type),
     async frame(boxes, ms = 80) {
@@ -173,6 +174,48 @@ export async function mountApp(t, App, { Recognizer, mode = 'private', install }
 }
 
 // Browser callbacks are driven by the test, independently of start/stop/abort.
+export function audioDevice() {
+  const permission = Promise.withResolvers();
+  const track = Object.assign(new EventTarget(), { stops: 0, stop() { this.stops++; } });
+  const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+  const microphone = { requests: 0, contexts: [], track, stream, permission };
+  class Node {
+    connect(next) { return next; }
+    disconnect() {}
+  }
+  class AudioContext {
+    state = 'running';
+    sampleRate = 48000;
+    destination = new Node();
+    constructor() { microphone.contexts.push(this); }
+    createMediaStreamSource(s) { assert.equal(s, stream); return new Node(); }
+    createScriptProcessor() { return this.processor = new Node(); }
+    createGain() { return Object.assign(new Node(), { gain: { value: 1 } }); }
+    async resume() { this.state = 'running'; }
+    async close() { this.state = 'closed'; }
+    frame(channels) {
+      const buffer = {
+        length: channels[0].length, numberOfChannels: channels.length, sampleRate: this.sampleRate,
+        getChannelData: i => channels[i],
+      };
+      this.processor.onaudioprocess?.({ inputBuffer: buffer,
+        outputBuffer: { getChannelData: () => new Float32Array(buffer.length) } });
+    }
+  }
+  microphone.install = (host = '127.0.0.1') => {
+    window.location = new URL('https://' + host + '/');
+    window.AudioContext = AudioContext;
+    navigator.mediaDevices.getUserMedia = async constraints => {
+      assert.ok(constraints.audio);
+      microphone.constraints = constraints;
+      microphone.requests++;
+      return permission.promise;
+    };
+  };
+  return microphone;
+}
+
+
 export function speechDevice({ available = () => 'available', startError } = {}) {
   const starts = [];
   const queries = [];

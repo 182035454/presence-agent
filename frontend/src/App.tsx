@@ -4,6 +4,8 @@ import { FirstSpeechWait, type SpeechWaitPhase } from "./audio/firstSpeechWait";
 import { PcmPlayer } from "./audio/PcmPlayer";
 import { TurnPerformance, normalizePhraseEmotion, type PhraseEmotion } from "./audio/turnPerformance";
 import { useHoldSpeech } from "./audio/useHoldSpeech";
+import { HandsFreeVoice, type VoiceState } from "./audio/handsFreeVoice";
+import { canRecordWav } from "./audio/WavRecorder";
 import { ChatBubble, GazeTarget, Mode, ModeStateSnapshot } from "./types";
 import {
   applyGazeCalibration,
@@ -56,6 +58,8 @@ export default function App() {
   const epochRef = useRef<number>(1);
   const isControllerRef = useRef<boolean>(false);
   const controlToken = useRef("");
+  const publicSttToken = useRef("");
+  const localSttReady = useRef(false);
   const lastKnownTurnIdRef = useRef<number>(0);
   const minAcceptedTurnIdRef = useRef<number>(0);
   const interactionTick = useRef(0);
@@ -74,6 +78,7 @@ export default function App() {
   const reconnectDelay = useRef(1000);
   const subtitleTimer = useRef<number | undefined>(undefined);
   const [health, setHealth] = useState<ProviderHealth | null>(null);
+  const [voiceState, setVoiceState] = useState<VoiceState>("off");
   const [healthError, setHealthError] = useState(false);
   const healthRequest = useRef<AbortController | null>(null);
   const [snapshot, setSnapshot] = useState<ModeStateSnapshot>({
@@ -194,7 +199,7 @@ export default function App() {
     return true;
   }, [firstSpeech, send]);
   const interrupt = useCallback(() => {
-    if (!isControllerRef.current) return;
+    if (modeRef.current === "private" && !isControllerRef.current) return;
     const epoch = epochRef.current;
     if (firstSpeech.interrupt(epoch)) {
       performanceTrack.cancel();
@@ -205,13 +210,6 @@ export default function App() {
       performanceTrack.manualInterrupt(epoch);
     }
   }, [firstSpeech, stopWaitingTurn, performanceTrack]);
-  useEffect(() => {
-    const keydown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.repeat && !event.isComposing) interrupt();
-    };
-    window.addEventListener("keydown", keydown);
-    return () => window.removeEventListener("keydown", keydown);
-  }, [interrupt]);
 
   const purgePrivateUi = useCallback(() => {
     clearPlaybackUi();
@@ -258,9 +256,45 @@ export default function App() {
     localSttReady: health?.capabilities?.local_stt === true,
     getControlToken: () => isControllerRef.current && modeRef.current === "private" ? controlToken.current : "",
   });
+  const [handsFree] = useState(() => new HandsFreeVoice({
+    scope: () => {
+      if (wsRef.current?.readyState !== WebSocket.OPEN) return null;
+      const mode = modeRef.current, controller = isControllerRef.current;
+      const token = mode === "public" ? publicSttToken.current : controller ? controlToken.current : "";
+      return token ? { mode, controller, epoch: epochRef.current, token, localAsr: localSttReady.current } : null;
+    },
+    playing: () => playerRef.current?.isPlaying === true,
+    playbackEcho: frame => playerRef.current?.isPlaybackEcho(frame) === true,
+    performance: performanceTrack, state: setVoiceState, error: setTurnError, send: sendText,
+    onset: () => {
+      interactionTick.current++;
+      if (performanceTrack.waiting) interrupt();
+    },
+  }));
+  useLayoutEffect(() => {
+    localSttReady.current = connected && health?.capabilities?.local_stt === true;
+    if (!localSttReady.current) handsFree.stop();
+  }, [connected, health, handsFree]);
+  const manualInterrupt = useCallback(() => {
+    handsFree.discardUtterance();
+    interrupt();
+  }, [handsFree, interrupt]);
+  useEffect(() => {
+    const keydown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.repeat && !event.isComposing) manualInterrupt();
+    };
+    const stop = () => handsFree.stop();
+    window.addEventListener("keydown", keydown);
+    window.addEventListener("pagehide", stop);
+    return () => {
+      window.removeEventListener("keydown", keydown);
+      window.removeEventListener("pagehide", stop);
+      stop();
+    };
+  }, [manualInterrupt, handsFree]);
   const startSpeech = () => {
     const epoch = epochRef.current, mode = modeRef.current;
-    if (!connected || (mode === "private" && !isControllerRef.current)) return;
+    if (handsFree.enabled || !connected || (mode === "private" && !isControllerRef.current)) return;
     speech.start(epoch, mode === "private", () => {
       if (epoch !== epochRef.current || mode !== modeRef.current || (mode === "private" && !isControllerRef.current)) return;
       interrupt();
@@ -291,7 +325,7 @@ export default function App() {
 
   const beginObject = useCallback((label: string, jpeg: string, manual = false) => {
     if (modeRef.current !== "private" || !isControllerRef.current) return;
-    if (!manual && (observation.current?.manual || holdingSpeech.current || performanceTrack.waiting
+    if (!manual && (observation.current?.manual || holdingSpeech.current || handsFree.busy || performanceTrack.waiting
         || pendingSegmentsRef.current.size || playerRef.current?.isPlaying)) return;
     endObject();
     const id = crypto.randomUUID();
@@ -299,6 +333,7 @@ export default function App() {
     const tag = { obs_id: id, mode_epoch: epoch, label };
     if (!send({ type: "obs.begin", ...tag, manual })) return;
     if (manual) {
+      handsFree.discardUtterance();
       cancelSpeech();
       const previous = Math.max(lastKnownTurnIdRef.current, playerRef.current?.currentTurnId ?? 0);
       minAcceptedTurnIdRef.current = Math.max(minAcceptedTurnIdRef.current, previous);
@@ -316,13 +351,15 @@ export default function App() {
     observation.current = { id, epoch, manual };
     send({ type: "obs.frame", ...tag, crop_b64: jpeg });
     return id;
-  }, [send, endObject, clearPlaybackUi, performanceTrack, cancelSpeech]);
+  }, [send, endObject, clearPlaybackUi, performanceTrack, cancelSpeech, handsFree]);
 
   const triggerPrivacyCut = useCallback((bystanderX: number) => {
     if (modeRef.current !== "private") return;
     const epoch = epochRef.current;
     modeRef.current = "public";
     epochRef.current = epoch + 1;
+    handsFree.stop();
+    publicSttToken.current = "";
     cancelSpeech();
     performanceTrack.cancel(epoch);
     const cut = playerRef.current?.instantPrivacyCutoff() ?? {
@@ -353,7 +390,7 @@ export default function App() {
     endObject();
     const calibrated = applyGazeCalibration(bystanderX, 0.05, calibrationRef.current);
     gazeRef.current = { x: calibrated.x, y: 0.05, leanIn: 0, glanceMode: "bystander" };
-  }, [cancelSpeech, endObject, purgePrivateUi, send, performanceTrack]);
+  }, [cancelSpeech, endObject, purgePrivateUi, send, performanceTrack, handsFree]);
 
   const { videoRef, state: faceState, objectVisible, enabled: cameraEnabled, startCamera, stopCamera, captureForReview } = useFacePresence({
     modeRef,
@@ -463,6 +500,8 @@ export default function App() {
       if (wsRef.current !== ws) return;
       wsRef.current = null;
       isControllerRef.current = false;
+      handsFree.stop();
+      publicSttToken.current = "";
       cancelSpeech();
       endObject();
       performanceTrack.cancel(epochRef.current);
@@ -478,6 +517,7 @@ export default function App() {
       const msg = JSON.parse(ev.data);
       if (msg.type === "control.granted") {
         if (typeof msg.control_token === "string") {
+          if (msg.control_token !== controlToken.current) handsFree.stop();
           controlToken.current = msg.control_token;
           saveTabControlToken(msg.control_token);
         }
@@ -495,6 +535,7 @@ export default function App() {
           setConnected(true);
         }
         if (typeof msg.control_token === "string" && msg.control_token) {
+          if (msg.control_token !== controlToken.current) handsFree.stop();
           controlToken.current = msg.control_token;
           saveTabControlToken(msg.control_token);
         }
@@ -504,6 +545,7 @@ export default function App() {
         const prevIsCtrl = isControllerRef.current;
         const nextIsCtrl = typeof msg.is_controller === "boolean" ? msg.is_controller : prevIsCtrl;
         if (shouldDemoteController({ prevIsController: prevIsCtrl, nextIsController: nextIsCtrl, nextMode: msg.mode })) {
+          handsFree.stop();
           const floor = Math.max(minAcceptedTurnIdRef.current, lastKnownTurnIdRef.current, player.currentTurnId);
           minAcceptedTurnIdRef.current = floor;
           performanceTrack.cancel();
@@ -520,6 +562,14 @@ export default function App() {
         }
         interactionTick.current++;
         const modeChanged = modeRef.current !== msg.mode || epochRef.current !== msg.mode_epoch;
+        if (modeChanged || nextIsCtrl !== prevIsCtrl) {
+          handsFree.stop();
+          publicSttToken.current = "";
+        }
+        if (msg.mode === "public" && typeof msg.public_stt_token === "string") {
+          if (msg.public_stt_token !== publicSttToken.current) handsFree.stop();
+          publicSttToken.current = msg.public_stt_token;
+        }
         if (modeChanged) {
           closeMemory();
           performanceTrack.cancel(epochRef.current);
@@ -536,7 +586,7 @@ export default function App() {
         modeRef.current = msg.mode;
         epochRef.current = msg.mode_epoch;
         player.syncEpoch(msg.mode_epoch);
-        if (nextIsCtrl) stopWaitingTurn(msg.mode_epoch, msg.turn_id);
+        if (nextIsCtrl || msg.mode === "public") stopWaitingTurn(msg.mode_epoch, msg.turn_id);
         if (nextIsCtrl && msg.mode === "private" && memoryEpoch.current === msg.mode_epoch) {
           send({ type: "memory.list", mode_epoch: msg.mode_epoch });
         }
@@ -629,7 +679,7 @@ export default function App() {
       } else if (msg.type === "obs.candidate") {
         const obs = observation.current;
         if (!obs || obs.id !== msg.obs_id || !isControllerRef.current || modeRef.current !== "private"
-            || (!obs.manual && (!objectVisible.current || holdingSpeech.current || performanceTrack.waiting
+            || (!obs.manual && (!objectVisible.current || holdingSpeech.current || handsFree.busy || performanceTrack.waiting
               || pendingSegmentsRef.current.size || player.isPlaying))) return;
         window.clearTimeout(photoTimer.current);
         ws.send(
@@ -650,6 +700,8 @@ export default function App() {
       window.clearTimeout(photoTimer.current);
       window.clearTimeout(subtitleTimer.current);
       if (wsRef.current === ws) wsRef.current = null;
+      handsFree.stop();
+      publicSttToken.current = "";
       firstSpeech.clear();
       ws.onclose = null;
       ws.onmessage = null;
@@ -658,10 +710,11 @@ export default function App() {
       player.dispose();
       ws.close();
     };
-  }, [connectionAttempt, cancelSpeech, endObject, objectVisible, purgePrivateUi, send, performanceTrack, clearPlaybackUi, firstSpeech, stopWaitingTurn, closeMemory]);
+  }, [connectionAttempt, cancelSpeech, endObject, objectVisible, purgePrivateUi, send, performanceTrack, clearPlaybackUi, firstSpeech, stopWaitingTurn, closeMemory, handsFree]);
 
   const sendMessage = (textOverride?: string) => {
     if (sendText(textOverride ?? input, epochRef.current)) {
+      handsFree.discardUtterance();
       cancelSpeech();
       if (!textOverride) setInput("");
     }
@@ -670,10 +723,26 @@ export default function App() {
   // When camera is enabled, require fresh consecutive single-face confirmation (rejects frozen frames)
   const isController = connected && snapshot.is_controller === true;
   const canChat = connected && (isController || snapshot.mode === "public");
+  const voiceReason = !canChat ? "请先连接并取得对话权限"
+    : health?.capabilities?.local_stt !== true ? "免手对话需要可用的本机听写服务"
+    : !canRecordWav() ? "请在支持麦克风录音的本机浏览器中打开"
+    : !(snapshot.mode === "public" ? publicSttToken.current : controlToken.current) ? "正在等待本机听写授权" : "";
+  const voiceStatus = { off: "", opening: "正在打开麦克风…", listening: "免手聆听中",
+    speaking: "听到你在说…", transcribing: "正在本机听写…" }[voiceState];
+  const toggleHandsFree = () => {
+    if (handsFree.enabled) { handsFree.stop(); return; }
+    if (voiceReason || speech.holding || speech.transcribing) return;
+    speech.cancel();
+    setTurnError("");
+    playerRef.current?.unlock(true);
+    handsFree.start();
+  };
   const micReason = snapshot.mode === "private"
     ? speech.localSupport === "checking" ? "正在检查本机中文识别"
       : speech.localSupport === "available" ? "" : "本机听写服务与浏览器离线中文识别均不可用，请使用文字"
     : speech.browserSupported ? "" : "浏览器不支持语音识别，请使用文字";
+  const idleVoiceHint = !canChat ? "" : !voiceReason && micReason ? "可开启免手对话，或使用文字。"
+    : !micReason ? voiceReason : micReason;
   const freshSingleFace = isFreshSingleFace(faceState);
   const canResumePrivate = connected && isController && (cameraEnabled ? freshSingleFace : true);
 
@@ -774,9 +843,9 @@ export default function App() {
   const readInteraction = useCallback(() => ({
     tick: interactionTick.current,
     mode: modeRef.current,
-    active: performanceTrack.waiting || holdingSpeech.current || !!observation.current || modeRef.current === "public" || !!playerRef.current?.isPlaying,
+    active: performanceTrack.waiting || holdingSpeech.current || handsFree.busy || !!observation.current || modeRef.current === "public" || !!playerRef.current?.isPlaying,
     mouth: playerRef.current?.getMouthFrame() ?? 0,
-  }), [performanceTrack]);
+  }), [performanceTrack, handsFree]);
 
   const visibleMessages = messages.filter((m) =>
     snapshot.mode === "public" || !isController ? m.mode === "public" : true
@@ -1062,7 +1131,13 @@ export default function App() {
           <input
             disabled={!canChat}
             value={input}
-            onChange={(e) => { if (!waitingForSpeech) performanceTrack.listen(); interactionTick.current++; setInput(e.target.value); }}
+            onChange={(e) => {
+              if (handsFree.enabled) handsFree.stop();
+              if (!waitingForSpeech) performanceTrack.listen();
+              interactionTick.current++;
+              setInput(e.target.value);
+            }}
+            onCompositionStart={() => { if (handsFree.enabled) handsFree.stop(); }}
             onCompositionUpdate={() => { if (!waitingForSpeech) performanceTrack.listen(); interactionTick.current++; }}
             placeholder={
               snapshot.mode === "private"
@@ -1070,11 +1145,11 @@ export default function App() {
                 : "公开模式输入（私密记忆已隔离）..."
             }
           />
-          {(speaking || waitingForSpeech) && isController && <button type="button" className="warn-btn" onClick={interrupt} title="Esc">打断</button>}
+          {(speaking || waitingForSpeech) && canChat && <button type="button" className="warn-btn" onClick={manualInterrupt} title="Esc">打断</button>}
           <button
             type="button"
             className="hold-speech"
-            disabled={!canChat || !!micReason}
+            disabled={voiceState !== "off" || !canChat || !!micReason}
             aria-pressed={speech.holding}
             title={micReason || (snapshot.mode === "private" ? "使用设备上的中文语音识别" : "按住录音，松开发送")}
             onPointerDown={(event) => {
@@ -1100,14 +1175,19 @@ export default function App() {
           >
             {speech.holding ? "松开发送" : "按住说话"}
           </button>
+          <button type="button" className="hands-free" aria-pressed={voiceState !== "off"}
+            disabled={voiceState === "off" && (!!voiceReason || speech.holding || speech.transcribing)}
+            title={voiceReason || "使用本机麦克风和听写，开口可打断播报"} onClick={toggleHandsFree}>
+            {voiceState === "off" ? "免手对话" : "关闭免手"}
+          </button>
           <button type="submit" className="primary-btn" disabled={!canChat}>
             发送
           </button>
         </form>
         <div className="conversation-status" role={turnError ? "alert" : "status"}>
           {turnError || speech.error || (audioBlocked ? "浏览器暂停了声音，点击页面即可继续播放。"
-            : speech.transcribing ? "正在本机听写…" : looking ? "正在看你展示的东西…"
-            : waitPhase === "preparing" && liveSubtitle ? waitText : micReason)}
+            : voiceStatus || (speech.transcribing ? "正在本机听写…" : looking ? "正在看你展示的东西…"
+            : waitPhase === "preparing" && liveSubtitle ? waitText : idleVoiceHint))}
         </div>
         <div className="credit-line">
           <span>默认 VRM 模型：Seed-san © VirtualCast, Inc.</span>

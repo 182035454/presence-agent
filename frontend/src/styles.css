@@ -253,7 +253,7 @@ button:hover,
 }
 
 .hold-speech { touch-action: none; user-select: none; }
-.hold-speech[aria-pressed="true"] { background: #0f766e; }
+.hold-speech[aria-pressed="true"], .hands-free[aria-pressed="true"] { background: #0f766e; }
 button:disabled { opacity: 0.55; cursor: not-allowed; }
 
 .cam-caption,
@@ -378,5 +378,7 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
   .app-shell { --header-height: 106px; --dock-height: clamp(164px, 28dvh, 210px); }
   .top-bar { margin: 6px 8px; }
   .chat-dock { width: calc(100% - 12px); padding: 8px; }
+  .chat-form { gap: 4px; }
+  .chat-form button { white-space: nowrap; padding-inline: 7px; }
   .inspect-panel { top: auto; bottom: 6px; max-height: 40%; }
 }
