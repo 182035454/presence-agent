@@ -693,11 +693,14 @@ test("PcmPlayer 独立 GainNode 淡出不被后续公开句解除，且乱序完
     assert.equal(gains.length, 2);
     assert.equal(privateGain.cancelled, false);
 
-    // stopActive() immediately stops ongoing audio on barge-in or turn.error
+    // The retired turn is invalid immediately. Its private gain stays connected until silence.
     player.enqueuePcmBase64(2, 2, 1, pcm, 24000);
     assert.equal(player.isPlaying, true);
     player.stopActive();
     assert.equal(player.isPlaying, false);
+    assert.equal(gains[1].disconnected, false);
+    assert.equal(gains[1].rampedToZero, true);
+    sources.at(-1).finish();
     assert.equal(gains[1].disconnected, true);
     player.dispose();
   } finally {
@@ -864,6 +867,46 @@ function vowelPcm(rate, seconds, f1, f2) {
   return Buffer.from(pcm.buffer).toString("base64");
 }
 const mouthSilent = frame => Object.keys(VRM_MOUTH).every(k => frame[k] === 0) && frame.energy === 0;
+
+for (const stop of ["stopTurn", "stopActive"]) {
+  test(stop + " leaves 95 ms of visual release, bounded by new speech and privacy", t => {
+    const ctx = playbackClock(t), player = new PcmPlayer();
+    t.after(() => player.dispose());
+    ctx.outputLatency = .01;
+    const start = id => {
+      player.beginSegment(1, id, 1);
+      player.enqueuePcmBase64(1, id, 1, vowelPcm(24000, .4, 790, 1260));
+      ctx.currentTime = ctx.sources.at(-1).startAt + ctx.outputLatency + .1;
+    };
+    for (let id = 1; id <= 3; id++) {
+      start(id);
+      const open = player.getRenderMouthFrame().aa;
+      assert.ok(open > .45);
+      player[stop](id);
+      const at = ctx.currentTime;
+      assert.equal(player.isPlaying, false);
+      assert.ok(mouthSilent(player.getMouthFrame()));
+      assert.equal(player.getRenderMouthFrame().aa, open);
+      assert.equal(player.beginSegment(1, id, 2), false);
+      ctx.currentTime = at + .0475;
+      const mid = player.getRenderMouthFrame().aa;
+      assert.ok(mid > open * .4 && mid < open * .6);
+      if (id === 1) {
+        ctx.currentTime = at + .096;
+        assert.ok(mouthSilent(player.getRenderMouthFrame()));
+      } else if (id === 2) {
+        player.beginSegment(1, 3, 1);
+        player.enqueuePcmBase64(1, 3, 1, Buffer.alloc(1200).toString("base64"));
+        // A new turn's actual silent/bilabial samples must suppress the old vowel.
+        ctx.currentTime = ctx.sources.at(-1).startAt + ctx.outputLatency + .002;
+        assert.ok(mouthSilent(player.getRenderMouthFrame()));
+      } else {
+        player.instantPrivacyCutoff();
+        assert.ok(mouthSilent(player.getRenderMouthFrame()));
+      }
+    }
+  });
+}
 
 test("PCM16 以 24/32 kHz 入队，在实际输出样本处切换五元音并冲刷不足一帧的段尾", t => {
   const ctx = playbackClock(t), player = new PcmPlayer();

@@ -286,6 +286,14 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
   text-align: center;
 }
 
+.subtitle-bar { opacity: 1; transition: opacity 170ms ease-in-out; }
+.subtitle-bar[data-leaving="true"] { opacity: 0; pointer-events: none; }
+@starting-style {
+  .subtitle-bar[data-leaving="false"] { opacity: 0.06; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .subtitle-bar { transition: none; }
+}
 .subtitle-bar:empty { display: none; }
 .subtitle-bar[data-waiting="true"] { font-size: 13px; color: #ccdae9; }
 

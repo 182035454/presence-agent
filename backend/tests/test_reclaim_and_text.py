@@ -6,6 +6,8 @@ from inspect import signature
 import json
 import re
 import socket
+import struct
+from time import perf_counter
 
 import httpx
 import pytest
@@ -116,6 +118,89 @@ async def inspect_state(address):
 
 def spoken(store):
     return [(row.turn_id, row.text) for row in store.load_recent_turns() if row.role == "assistant"]
+
+
+@pytest.mark.parametrize("action", ["turn.interrupt", "user.message"])
+@pytest.mark.parametrize("with_pcm", [False, True], ids=["before-first-pcm", "mid-phrase"])
+def test_cancel_closes_real_tts_socket_while_old_model_is_still_closing(backend, monkeypatch, record_property, action, with_pcm):
+    async def run():
+        received, eof, release_model = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        requests = []
+        eof_at = None
+        pcm = b"\0\x10" * 2400
+        wav = (b"RIFF" + struct.pack("<I", 36 + len(pcm)) + b"WAVEfmt "
+               + struct.pack("<IHHIIHH", 16, 1, 1, 24000, 48000, 2, 16)
+               + b"data" + struct.pack("<I", len(pcm)) + pcm)
+
+        async def tts(reader, writer):
+            nonlocal eof_at
+            try:
+                headers = await reader.readuntil(b"\r\n\r\n")
+                size = int(re.search(rb"(?im)^content-length: (\d+)", headers)[1])
+                requests.append(json.loads(await reader.readexactly(size))["input"])
+                if len(requests) == 1:
+                    writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nTransfer-Encoding: chunked\r\n\r\n")
+                    if with_pcm:
+                        open_wav = wav[:4] + b"\xff"*4 + wav[8:40] + b"\xff"*4 + pcm
+                        writer.write(b"%x\r\n" % len(open_wav) + open_wav + b"\r\n")
+                    await writer.drain()
+                    received.set()
+                    # The old response never finishes. Only the client can release this slot.
+                    if not await reader.read(1):
+                        eof_at = perf_counter()
+                        eof.set()
+                else:
+                    await eof.wait()
+                    writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: %d\r\n\r\n" % len(wav) + wav)
+                    await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        async def reply(messages, *a, **kw):
+            if messages[-1]["content"] == "下一轮":
+                yield "新的声音。"
+                return
+            try:
+                yield "上轮没说完。"
+                await asyncio.Event().wait()
+            finally:
+                # Slow LLM transport cleanup must never delay closing the TTS transport.
+                await release_model.wait()
+
+        async with await asyncio.start_server(tts, "127.0.0.1", 0) as listener:
+            base = f"http://127.0.0.1:{listener.sockets[0].getsockname()[1]}/v1"
+            adapter = ModelAdapters(Settings(provider_mode="local", tts_provider="jingjing", tts_base_url=base))
+            monkeypatch.setattr(adapter, "generate_reply", reply)
+            monkeypatch.setattr(backend, "adapters", adapter)
+            async with loopback() as address, tab(address) as (ws, _):
+                try:
+                    await send(ws, "user.message", mode_epoch=1, text="上一轮")
+                    turn = (await through(ws, "segment.text"))[-1]["turn_id"]
+                    await asyncio.wait_for(received.wait(), 2)
+                    if with_pcm:
+                        await through(ws, "audio.chunk", turn_id=turn)
+                    assert not eof.is_set()
+                    cancel_at = perf_counter()
+                    if action == "turn.interrupt":
+                        await send(ws, action, mode_epoch=1, turn_id=turn)
+                        await through(ws, "turn.interrupted", turn_id=turn)
+                    else:
+                        await send(ws, "user.message", mode_epoch=1, text="下一轮")
+                    # Explicit interrupt must close the socket on its own, even
+                    # when the user has not yet said anything else.
+                    await asyncio.wait_for(eof.wait(), 1)
+                    record_property("cancel_to_tts_eof_ms", round((eof_at - cancel_at) * 1000, 2))
+                    if action == "turn.interrupt":
+                        await send(ws, "user.message", mode_epoch=1, text="下一轮")
+                    frames = await through(ws, "turn.done")
+                    assert any(f["type"] == "audio.chunk" and f["turn_id"] > turn for f in frames)
+                    assert not any(f["type"] in TURN_EVENTS and f["turn_id"] == turn for f in frames)
+                    assert requests == ["上轮没说完。", "新的声音。"]
+                    assert not spoken(backend.private_memory)
+                finally:
+                    release_model.set()
+    asyncio.run(run())
 
 
 def test_public_observer_can_barge_only_into_its_own_current_public_reply(backend, monkeypatch):

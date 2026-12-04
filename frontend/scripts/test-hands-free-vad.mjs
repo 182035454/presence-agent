@@ -270,8 +270,10 @@ test('App microphone → playing PCM, mouth and actor → scoped WS interrupt, t
   const mouth=f.app.stage().readInteraction().mouth;
   assert.equal(mouth.activeTurnId,null);
   assert.deepEqual([mouth.aa,mouth.ih,mouth.ou,mouth.ee,mouth.oh,mouth.energy],[0,0,0,0,0,0]);
+  assert.ok(f.app.stage().readInteraction().renderMouth.energy > 0, "barge-in retains the visual tail only");
   assert.equal(performanceTrack.waiting,false);
   await f.frames(6,i=>voice(i+15));
+  assert.equal(f.app.stage().readInteraction().renderMouth.energy, 0);
   assert.ok(Object.values(performanceTrack.sample(actor, {}).upperBody).every(value => value === 0));
   await f.frames(37,silence);
   assert.equal(f.requests.length,1);

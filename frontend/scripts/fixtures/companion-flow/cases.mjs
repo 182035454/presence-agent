@@ -1,6 +1,7 @@
 import { act } from "react";
 import { check, host, providerHealth, report, state, withApp } from "./browser-fixture.jsx";
 import { WavRecorder } from "../../../src/audio/WavRecorder.ts";
+import { PcmPlayer } from "../../../src/audio/PcmPlayer.ts";
 
 const select = selector => host.querySelector(selector);
 const chat = () => select('[role="log"], .chat-log')?.innerText ?? "";
@@ -436,6 +437,30 @@ async function demotion(app) {
   check(chat().includes("公开回复仍然可见"), "Public replies also disappeared for the spectator");
 }
 
+async function interruptedSubtitle(app) {
+  const secret = "私聊即将淡出的字幕";
+  await ask(app);
+  await app.receive(sentence(secret));
+  await playSegment(app, secret);
+  const original = select(".subtitle-bar");
+  original.getAnimations().forEach(a => a.finish());
+  check(+getComputedStyle(original).opacity === 1, "Line did not reach full opacity");
+  await act(async () => window.dispatchEvent(new KeyboardEvent("keydown", {key:"Escape"})));
+  check(app.ws.sent.some(m => m.type === "turn.interrupt" && m.turn_id === 1), "Esc did not retire the turn");
+  check(original.isConnected && original.getAttribute("aria-hidden") === "true", "No detached, non-announced subtitle tail");
+  const transition = original.getAnimations().find(a => a.transitionProperty === "opacity");
+  check(transition && transition.effect.getTiming().duration === 170, "Missing 170 ms opacity transition");
+  transition.pause();
+  transition.currentTime = 85;
+  const halfway = +getComputedStyle(original).opacity;
+  check(halfway > .4 && halfway < .6, "No intermediate opacity: " + halfway);
+  await click(await findAction(cutName));
+  check(!original.isConnected && !host.textContent.includes(secret), "Privacy left the fading private line in the DOM");
+  await app.advance(200);
+  check(!host.textContent.includes(secret), "Old transition restored private content");
+  return "85 ms opacity = " + halfway.toFixed(3) + "; privacy removed the node before acknowledgement";
+}
+
 async function memoryPrivacy(app) {
   const secret = "秘密的红茶预算";
   const key = "pref:budget:红茶";
@@ -488,10 +513,73 @@ const cases = [
   ["下一轮复用段号，旧轮结束、错误及计时器不能清掉新字幕", oldTurn],
   ["TTS 失败显示 message，保留已到和后续的模型文字", ttsFailure],
   ["本地切公开立刻清空私聊、草稿和字幕，迟到帧不能恢复", privacyCut],
+  ["Esc 字幕淡出到一半再避嫌，私密节点当场移除", interruptedSubtitle],
   ["失去主控时清空私聊与错误，仍能看公开回复", demotion],
 ];
 
 const results = [];
+// Sample the actual Web Audio graph. Suspend exactly on render-quantum boundaries
+// so changes are scheduled at known sample indices, without a physical audio device.
+async function nativeCutEnvelopes() {
+  const rate = 24000, NativeContext = window.AudioContext;
+  let ctx;
+  window.AudioContext = class extends OfflineAudioContext {
+    constructor() { super(1, 8192, rate); ctx = this; }
+    get state() { return "running"; }
+  };
+  const reports = [];
+  try {
+    for (const kind of ["stopActive", "stopTurn+new", "privacy", "privacy-during-two-turns"]) {
+      const acks = [], player = new PcmPlayer(ack => acks.push(ack));
+      const play = (epoch, turn, level) => {
+        const data = new Int16Array(8192).fill(level * 32768);
+        const pcm = btoa(String.fromCharCode(...new Uint8Array(data.buffer)));
+        check(player.beginSegment(epoch, turn, 1) && player.enqueuePcmBase64(epoch, turn, 1, pcm), "PCM rejected");
+        player.markSegmentEnd(epoch, turn, 1);
+      };
+      try {
+        play(1, 1, .5);
+        const cut = ctx.suspend(1536 / rate);
+        const crossing = kind === "privacy-during-two-turns" ? ctx.suspend(2304 / rate) : null;
+        const output = ctx.startRendering();
+        await cut;
+        const at = Math.round(ctx.currentTime * rate);
+        if (kind === "privacy") player.instantPrivacyCutoff();
+        else if (kind === "stopActive") player.stopActive();
+        else player.stopTurn(1);
+        check(!player.isPlaying && !player.beginSegment(1, 1, 2), "Retired turn still accepts audio");
+        if (kind === "stopTurn+new" || crossing) play(1, 2, .125);
+        await ctx.resume();
+        if (crossing) {
+          await crossing;
+          player.instantPrivacyCutoff();
+          play(2, 3, .0625);
+          await ctx.resume();
+        }
+        const samples = (await output).getChannelData(0);
+        const level = ms => samples[at + Math.round(ms * rate / 1000)];
+        const near = (ms, expected) => check(Math.abs(level(ms) - expected) < .001,
+          kind + " at " + ms + " ms: " + level(ms) + " expected " + expected);
+        near(-2, .5);
+        if (kind === "privacy") {
+          near(10, .25); near(20, 0); near(95, 0);
+        } else if (crossing) {
+          near(24, .5 * (1 - 24/95) + .125);
+          near(52, .0625); near(96, .0625); // public PCM only, for both private gains
+        } else {
+          const fresh = kind === "stopTurn+new" ? .125 : 0;
+          near(5, .5 * (1 - 5/95)); near(47.5, .25 + fresh);
+          near(94, .5 / 95 + fresh); near(95, fresh); near(150, fresh);
+        }
+        check(!acks.some(a => a.turn_id === 1 || (crossing && a.turn_id === 2)), "Retired PCM was acknowledged");
+        reports.push(kind + " @10/47.5/95ms=" + [10,47.5,95].map(ms => level(ms).toFixed(4)).join("/"));
+      } finally { player.dispose(); }
+    }
+    return reports.join(" · ");
+  } finally { window.AudioContext = NativeContext; }
+}
+try { results.push({ name: "真实 Web Audio 样本验证普通 95 ms、隐私 20 ms、重叠淡出及新轮隔离", detail: await nativeCutEnvelopes() }); }
+catch (error) { results.push({ name: "真实 Web Audio 样本验证普通 95 ms、隐私 20 ms、重叠淡出及新轮隔离", error: String(error?.message ?? error) }); }
 // Exercise the shipping AudioWorklet in Edge's real audio rendering thread. The
 // browser permissions policy blocks physical devices; only this buffer can enter.
 async function nativeMicFrames() {

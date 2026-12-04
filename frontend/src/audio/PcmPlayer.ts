@@ -3,6 +3,7 @@ import { PlaybackEcho } from "./playbackEcho.ts";
 
 const SAMPLE_RATE = 24000;
 const FADE_SECONDS = 0.02;
+const CONVERSATIONAL_FADE_SECONDS = 0.095;
 
 export interface PlaybackAckPayload {
   mode_epoch: number;
@@ -31,6 +32,9 @@ export class PcmPlayer {
   private readonly phrases = new Map<number, string>();
   private activeSources: ActiveSource[] = [];
   private nextStartTime = 0;
+  private firstStartTime = Infinity;
+  private retiring = new Set<{ epoch: number; silence: () => void }>();
+  private mouthRelease?: { frame: MouthFrame; at: number; epoch: number };
 
   private acceptedEpoch = 1;
   private safetyRev = 0;
@@ -58,6 +62,10 @@ export class PcmPlayer {
   }
 
   private clearStartTimers(): void {
+    // instantPrivacyCutoff advances the epoch before coming here. A previous
+    // conversational fade may still be audible even when activeTurnId is zero.
+    for (const tail of this.retiring) if (tail.epoch !== this.acceptedEpoch) tail.silence();
+    if (this.mouthRelease?.epoch !== this.acceptedEpoch) this.mouthRelease = undefined;
     for (const id of this.pendingStartTimers) {
       globalThis.clearTimeout(id);
     }
@@ -105,7 +113,7 @@ export class PcmPlayer {
   public syncEpoch(epoch: number): void {
     if (epoch > this.acceptedEpoch) {
       this.lips.cancel(this.acceptedEpoch);
-      this.stopActive();
+      this.stopForAccessChange();
       this.acceptedEpoch = epoch;
     }
   }
@@ -116,6 +124,7 @@ export class PcmPlayer {
     if (turnId !== this.activeTurnId) {
       this.stopTurn(this.activeTurnId);
       this.activeTurnId = turnId;
+      this.firstStartTime = Infinity;
       this.lastFullSegmentId = 0;
       this.completedSegments.clear();
       this.segmentEndTimes.clear();
@@ -166,6 +175,7 @@ export class PcmPlayer {
 
     const startSample = Math.ceil(Math.max(ctx.currentTime + 0.015, this.nextStartTime) * rate - 1e-7);
     const startTime = startSample / rate;
+    this.firstStartTime = Math.min(this.firstStartTime, startTime);
     const text = this.phrases.get(segmentId);
     this.phrases.delete(segmentId);
     if (rate === 24000 || rate === 32000) {
@@ -262,33 +272,69 @@ export class PcmPlayer {
     this.stopActive(turnId);
   }
 
-  /** Immediately stop current turn audio & pending subtitles while retaining an invalidated turn floor. */
+  private fadeRetiredGain(gain: GainNode, sources: ActiveSource[], now: number): void {
+    const end = now + CONVERSATIONAL_FADE_SECONDS;
+    const level = gain.gain.value;
+    gain.gain.cancelScheduledValues(now);
+    gain.gain.setValueAtTime(level, now);
+    gain.gain.linearRampToValueAtTime(0, end);
+
+    const disconnect = () => {
+      if (this.retiring.delete(tail)) gain.disconnect();
+    };
+    const tail = { epoch: this.acceptedEpoch, silence: () => {
+      disconnect(); // Privacy also cuts sources scheduled to start later in this tail.
+      for (const { node } of sources) {
+        node.onended = null;
+        try { node.stop(); } catch { /* already ended */ }
+      }
+    } };
+    this.retiring.add(tail);
+    // Let the audio clock finish the ramp even if the JS thread is stalled.
+    let remaining = sources.length;
+    const ended = () => { if (--remaining === 0) disconnect(); };
+    for (const { node } of sources) {
+      node.onended = ended;
+      try { node.stop(end); } catch { ended(); }
+    }
+  }
+
+  /** Retire the turn synchronously. Only its detached audio and visual release remain. */
   public stopActive(invalidateThroughTurnId?: number): void {
     const floor = Math.max(this.minAcceptedTurnId, this.activeTurnId, invalidateThroughTurnId ?? 0);
+    const gain = this.turnGain, sources = this.activeSources, ctx = this.ctx;
+    const canFade = ctx?.state === "running" && gain !== null && sources.length > 0;
+    if (canFade) {
+      this.mouthRelease = { frame: this.getRenderMouthFrame(), at: ctx.currentTime, epoch: this.acceptedEpoch };
+    }
+    this.turnGain = null;
+    this.activeSources = [];
     this.minAcceptedTurnId = floor;
     this.lips.cancel(this.acceptedEpoch, floor);
     this.activeTurnId = 0;
-    const oldGain = this.turnGain;
-    this.turnGain = null;
-    for (const source of this.activeSources) {
-      try {
-        source.node.stop();
-      } catch {
-        // already stopped
-      }
-    }
-    try {
-      oldGain?.disconnect();
-    } catch {
-      // already disconnected
-    }
-    this.activeSources = [];
     this.nextStartTime = 0;
+    this.firstStartTime = Infinity;
+    this.clearEchoReference();
     this.lastFullSegmentId = 0;
     this.completedSegments.clear();
     this.segmentEndTimes.clear();
     this.ackedSegments.clear();
     this.clearStartTimers();
+    if (canFade) {
+      this.fadeRetiredGain(gain, sources, ctx.currentTime);
+    } else {
+      gain?.disconnect();
+      for (const { node } of sources) {
+        try { node.stop(); } catch { /* already ended */ }
+      }
+    }
+  }
+
+  /** A lost controller can remain in the same epoch. Clear its tails without advancing the wire epoch. */
+  public stopForAccessChange(floor?: number): void {
+    this.stopActive(floor);
+    for (const tail of this.retiring) tail.silence();
+    this.mouthRelease = undefined;
   }
 
   /**
@@ -386,6 +432,25 @@ export class PcmPlayer {
     const rate = this.ctx?.sampleRate || SAMPLE_RATE;
     const sample = this.ctx?.state === "running" ? Math.round(this.audibleTime * rate) : -1;
     return this.lips.sampleAt(sample, rate);
+  }
+
+  /** Sampled by the avatar's render loop. Never feed the visual tail to playback or VAD. */
+  getRenderMouthFrame(live = this.getMouthFrame()): MouthFrame {
+    const tail = this.mouthRelease, ctx = this.ctx;
+    if (!tail) return live;
+    if (!ctx || ctx.state !== "running" || tail.epoch !== this.acceptedEpoch ||
+        (this.activeTurnId !== 0 && this.audibleTime >= this.firstStartTime)) {
+      this.mouthRelease = undefined;
+      return live;
+    }
+    const t = (ctx.currentTime - tail.at) / CONVERSATIONAL_FADE_SECONDS;
+    if (t >= 1) { this.mouthRelease = undefined; return live; }
+    const weight = 1 - t * t * (3 - 2 * t);
+    const frame = { ...live };
+    for (const key of ["aa", "ih", "ou", "ee", "oh", "closed", "energy"] as const) {
+      frame[key] = tail.frame[key] * weight;
+    }
+    return frame;
   }
 
   get currentTurnId(): number {

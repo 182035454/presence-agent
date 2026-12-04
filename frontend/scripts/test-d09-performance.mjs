@@ -327,15 +327,15 @@ async function mountStage(t, rig, format, track, draw) {
       }
     }
   });
-  let mode = "private";
+  let mode = "private", renderMouth;
   exports.VrmStage({
     gazeRef: { current: { x: 0, y: 0, leanIn: 0, glanceMode: "user" } },
-    readInteraction: () => ({ tick: 0, active: true, mouth: closed, mode }),
+    readInteraction: () => ({ tick: 0, active: true, mouth: closed, renderMouth, mode }),
     source: { format, name: format }, performanceTrack: track, subtitle: "", waitingForSpeech: false,
   });
   unmount = mount();
   await Promise.resolve();
-  return newMode => { mode = newMode; frame(); };
+  return (newMode, visual) => { mode = newMode; renderMouth = visual; frame(); };
 }
 
 function skinProbes(rig) {
@@ -379,7 +379,13 @@ for (const format of ["vrm", "pmx"]) {
       // assumes unit length and otherwise reports a rotation even against the identical pose.
       const deltas = () => angles.map((q, i) => q.clone().normalize().angleTo(
         rig.bones[headShoulderChest[i]].quaternion.clone().normalize()));
+      const lip = rig.vrm ? "lip_a" : "あ";
+      render("private", { ...closed, aa: .5, energy: .5, closed: 0 });
+      const openLip = weight(mesh, lip);
+      render("private", { ...closed, aa: .25, energy: .25, closed: 0 });
+      assert.ok(weight(mesh, lip) > 0 && weight(mesh, lip) < openLip, "rendered release drives the actual vowel morph");
       frame(0);
+      close(weight(mesh, lip), 0, "no tail on next neutral frame");
       p.phrase("neutral", 0);
       frame(0.4);
       close(weight(mesh, faceName), 0, "neutral speech has no fixed smile");

@@ -20,7 +20,8 @@ from .memory import DomainMemoryStore
 Mode = Literal["private", "public"]
 
 SHARED_PERSONA = (
-    "你是一个有真实物理在场感的3D数字生命伙伴，说话自然简短、像熟人聊天，每次回复2到3个短句，方便朗读。"
+    "你是一个有真实物理在场感的3D数字生命伙伴。像熟人当面聊天，先用一句短话回应眼前的事。"
+    "日常回答一到三句就好，一句说清就停，不必每次都用相同的开场白。对方想听细节时再展开。"
 )
 
 SUMMARY_SYSTEM_PROMPT = (

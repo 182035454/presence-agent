@@ -10,18 +10,42 @@ import { MicroActing } from "./microActing";
 
 interface VrmStageProps {
   gazeRef: React.MutableRefObject<GazeTarget>;
-  readInteraction: () => { tick: number; active: boolean; mouth: number | MouthFrame; mode?: "private" | "public" };
+  readInteraction: () => { tick: number; active: boolean; mouth: number | MouthFrame; renderMouth?: MouthFrame; mode?: "private" | "public" };
   performanceTrack: TurnPerformance;
   source: AvatarSource;
   subtitle: string;
+  subtitleScope: number;
   waitingForSpeech: boolean;
+}
+
+// Keeping the outgoing line allows a real opacity transition. App remounts
+// this component on a privacy boundary, which also removes any outgoing DOM.
+function StageSubtitle({ text, waiting }: { text: string; waiting: boolean }) {
+  const [lines, setLines] = useState({ current: text, waiting, previous: "", previousWaiting: false });
+  if (text !== lines.current) {
+    const outgoing = lines.current || lines.previous;
+    setLines({ current: text, waiting, previous: outgoing === text ? "" : outgoing,
+      previousWaiting: lines.current ? lines.waiting : lines.previousWaiting });
+  }
+  useEffect(() => {
+    if (!lines.previous) return;
+    const timer = window.setTimeout(() => setLines(old => ({ ...old, previous: "" })), 170);
+    return () => window.clearTimeout(timer);
+  }, [lines.current, lines.previous]);
+
+  const line = (value: string, isWaiting: boolean, leaving: boolean) => value && (
+    <div key={value} className="subtitle-bar" data-waiting={isWaiting} data-leaving={leaving}
+      role={leaving ? undefined : "status"} aria-live={leaving ? undefined : "polite"}
+      aria-hidden={leaving || undefined} aria-atomic="true">{value}</div>
+  );
+  return <>{[line(text, waiting, false), line(lines.previous, lines.previousWaiting, true)]}</>;
 }
 
 export const VrmStage: React.FC<VrmStageProps> = ({
   gazeRef,
   readInteraction,
   performanceTrack,
-  source, subtitle, waitingForSpeech,
+  source, subtitle, subtitleScope, waitingForSpeech,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [statusText, setStatusText] = useState<string>("正在加载 3D 角色...");
@@ -202,7 +226,7 @@ export const VrmStage: React.FC<VrmStageProps> = ({
         for (const eye of [leftEye, rightEye]) {
           rotateBone(eye, -(smooth.eyeY * 0.16 + eyePitch) * gazeWeight, (smooth.eyeX * 0.26 + eyeYaw) * gazeWeight, 0);
         }
-        rig.express(interaction.mouth, smooth.blinkFloor + (1 - smooth.blinkFloor) * acting.ambient.blink, idleSmile, acting.face);
+        rig.express(interaction.renderMouth ?? interaction.mouth, smooth.blinkFloor + (1 - smooth.blinkFloor) * acting.ambient.blink, idleSmile, acting.face);
         rig.update(dt);
       }
 
@@ -241,7 +265,7 @@ export const VrmStage: React.FC<VrmStageProps> = ({
     <div className="stage-wrap" data-format={source.format}>
       <div ref={containerRef} className="stage-canvas" />
       <div className="stage-badge">{statusText}</div>
-      <div role="status" aria-live="polite" aria-atomic="true" className="subtitle-bar" data-waiting={waitingForSpeech}>{subtitle}</div>
+      <StageSubtitle key={subtitleScope} text={subtitle} waiting={waitingForSpeech} />
     </div>
   );
 };

@@ -97,6 +97,7 @@ export default function App() {
 
   const [messages, setMessages] = useState<ChatBubble[]>([]);
   const [liveSubtitle, setLiveSubtitle] = useState<string>("");
+  const [subtitleScope, setSubtitleScope] = useState(0);
   const chatLogRef = useRef<HTMLDivElement>(null);
   const [waitPhase, setWaitPhase] = useState<SpeechWaitPhase>("idle");
   const [firstSpeech] = useState(() => new FirstSpeechWait(setWaitPhase));
@@ -212,6 +213,7 @@ export default function App() {
   }, [firstSpeech, stopWaitingTurn, performanceTrack]);
 
   const purgePrivateUi = useCallback(() => {
+    setSubtitleScope(n => n + 1);
     clearPlaybackUi();
     closeMemory();
     setLooking(false);
@@ -451,7 +453,7 @@ export default function App() {
       window.clearTimeout(subtitleTimer.current);
       subtitleTimer.current = window.setTimeout(() => {
         if (turn === doneTurn && !pendingSegmentsRef.current.size) setLiveSubtitle("");
-      }, 650);
+      }, 600); // 600 ms readable, then 170 ms to fade out.
     };
     const showText = (key: string, text: string, mode: Mode) => {
       setMessages(prev => prev.some(m => m.id === key) ? prev : [...prev, { id: key, role: "assistant", text, mode }]);
@@ -549,7 +551,7 @@ export default function App() {
           const floor = Math.max(minAcceptedTurnIdRef.current, lastKnownTurnIdRef.current, player.currentTurnId);
           minAcceptedTurnIdRef.current = floor;
           performanceTrack.cancel();
-          player.stopActive(floor);
+          player.stopForAccessChange(floor);
           cancelSpeech();
           endObject();
           purgePrivateUi();
@@ -840,12 +842,14 @@ export default function App() {
   const cutSummary = summarizeCutLatencies(cutSamples);
   const calibratedPrimary = applyGazeCalibration(faceState.primaryX, faceState.primaryY, calibration);
 
-  const readInteraction = useCallback(() => ({
-    tick: interactionTick.current,
-    mode: modeRef.current,
-    active: performanceTrack.waiting || holdingSpeech.current || handsFree.busy || !!observation.current || modeRef.current === "public" || !!playerRef.current?.isPlaying,
-    mouth: playerRef.current?.getMouthFrame() ?? 0,
-  }), [performanceTrack, handsFree]);
+  const readInteraction = useCallback(() => {
+    const player = playerRef.current, mouth = player?.getMouthFrame();
+    return {
+      tick: interactionTick.current, mode: modeRef.current,
+      active: performanceTrack.waiting || holdingSpeech.current || handsFree.busy || !!observation.current || modeRef.current === "public" || !!player?.isPlaying,
+      mouth: mouth ?? 0, renderMouth: player?.getRenderMouthFrame(mouth),
+    };
+  }, [performanceTrack, handsFree]);
 
   const visibleMessages = messages.filter((m) =>
     snapshot.mode === "public" || !isController ? m.mode === "public" : true
@@ -897,6 +901,7 @@ export default function App() {
         performanceTrack={performanceTrack}
         source={source}
         subtitle={liveSubtitle || (waitingForSpeech ? waitText : "")}
+        subtitleScope={subtitleScope}
         waitingForSpeech={waitingForSpeech && !liveSubtitle}
       />
 

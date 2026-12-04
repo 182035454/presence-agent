@@ -78,6 +78,34 @@ def test_first_natural_phrase_before_sentence_end(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("prefix", ["我听见你了，", "我来陪着你、", "你好呀朋友,"])
+def test_five_spoken_characters_release_tts_before_next_token(prefix, monkeypatch):
+    async def run():
+        adapter = ModelAdapters(Settings(provider_mode="local"))
+        release = asyncio.Event()
+
+        async def tokens(*a, **kw):
+            for ch in prefix:
+                yield ch
+            await release.wait()
+            yield "先喝水，慢慢说。"
+
+        monkeypatch.setattr(adapter, "_chat_tokens", tokens)
+        async with aclosing(adapter.generate_reply([], "private")) as stream:
+            assert await asyncio.wait_for(anext(stream), .5) == prefix
+            release.set()
+            assert [s async for s in stream] == ["先喝水，慢慢说。"]
+    asyncio.run(run())
+
+
+def test_opening_comma_does_not_split_short_fillers_markup_or_numeric_groups():
+    from app.providers import take_phrases
+    for short in ("嗯，", "好啊、", "  **好**  ，", "12,345"):
+        assert take_phrases(short, True) == ([], short)
+    assert take_phrases("嗯，我知道了，后面", True) == (["嗯，我知道了，"], "后面")
+    assert take_phrases("先听你说。然后慢慢聊，", True) == (["先听你说。"], "然后慢慢聊，")
+
+
 
 def test_bounded_prefetch_backpressure_order_and_numeric_diagnostics(tmp_path, monkeypatch, caplog):
     import json

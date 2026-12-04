@@ -44,6 +44,7 @@ _connected_clients: dict[str, WebSocket] = {}
 # Per-tab public listening credentials never enter storage or shared snapshots.
 _public_stt_grants: dict[str, tuple[int, bool, str]] = {}
 _active_reply_tasks: set[asyncio.Task[None]] = set()
+_reply_speakers: dict[asyncio.Task, asyncio.Task] = {}
 _active_vision_tasks: dict[str, asyncio.Task[None]] = {}
 
 
@@ -124,9 +125,17 @@ async def _broadcast_mode_state(snap: dict[str, object], fallback_ws: WebSocket 
             pass
 
 
+def _cancel_reply_task(task: asyncio.Task) -> None:
+    # Cancel both transports in the same event-loop tick. Waiting for the
+    # model's generator to close first can leave the previous TTS request open.
+    if (speaker := _reply_speakers.pop(task, None)) is not None:
+        speaker.cancel()
+    task.cancel()
+
+
 def _cancel_reply_tasks() -> None:
     for task in list(_active_reply_tasks):
-        task.cancel()
+        _cancel_reply_task(task)
     _active_reply_tasks.clear()
 
 
@@ -456,16 +465,17 @@ async def _stream_turn_reply(
             await report(exc, "tts")
 
     timing_token = turn_timing.set(mark)
+    owner = asyncio.current_task()
     speaker = asyncio.create_task(deliver_audio())
+    _reply_speakers[owner] = speaker
     try:
-        # Start the model request in this turn immediately; a slow or failed
-        # audio worker must never stall reading and publishing its next sentence.
-        await publish_text()
-        await speaker
+        await publish_text()  # Dispatch the model immediately in this turn.
+        await asyncio.shield(speaker)
         if current():
             await ws.send_json({"type": "turn.done", **scope, "segment_count": text_count})
     finally:
-        speaker.cancel()
+        if _reply_speakers.pop(owner, None) is not None:
+            speaker.cancel()
         await asyncio.gather(speaker, return_exceptions=True)
         turn_timing.reset(timing_token)
         # Explicit numeric-only allowlist, separate from the session event schema.
@@ -793,7 +803,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 if task := _active_vision_tasks.pop(obs_id, None):
                     task.cancel()
                 if speaking_obs == obs_id and local_active_task:
-                    local_active_task.cancel()
+                    _cancel_reply_task(local_active_task)
                     session.playback_stopped()
                     speaking_obs = None
 
@@ -828,7 +838,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 ):
                     continue
                 if local_active_task:
-                    local_active_task.cancel()
+                    _cancel_reply_task(local_active_task)
                 speaking_obs = obs_id
                 turn_id = session.start_reply_turn()
                 obs.origin_turn_id = turn_id
@@ -865,7 +875,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
             _active_reply_tasks.discard(local_active_task)
             tasks.append(local_active_task)
         for task in tasks:
-            task.cancel()
+            _cancel_reply_task(task)
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         if was_controller and _connected_clients:

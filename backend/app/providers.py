@@ -29,6 +29,7 @@ from .state import SUMMARY_SYSTEM_PROMPT, UNCERTAIN_VISION
 SAMPLE_RATE = 24000
 SENTENCE_END = re.compile(r'''(?:[。！？!?；;\n]+|(?<!\d)\.|\.(?=\D))[”’」』"']*''')
 FIRST_COMMA = re.compile(r"[，、]|(?<![0-9]),(?![0-9])")
+MIN_OPENING_CHARS = 5
 
 
 def take_sentences(text: str) -> tuple[list[str], str]:
@@ -56,7 +57,8 @@ def take_phrases(text: str, first: bool) -> tuple[list[str], str]:
     if first:
         end = SENTENCE_END.search(text)
         for comma in FIRST_COMMA.finditer(text, 0, end.start() if end else len(text)):
-            if len(text[:comma.start()].strip()) >= 8:
+            # Spaces, quotes and Markdown around a short interjection aren't spoken.
+            if sum(ch.isalnum() for ch in text[:comma.start()]) >= MIN_OPENING_CHARS:
                 rest, tail = take_sentences(text[comma.end():])
                 return [text[:comma.end()].strip(), *rest], tail
     return take_sentences(text)
