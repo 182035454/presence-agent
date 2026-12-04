@@ -396,3 +396,111 @@ def test_inflight_summary_return_and_next_compaction_cannot_reintroduce_forgotte
         say(s, "我们聊过谁？")
         payload = "\n".join(m["content"] for m in s.build_chat_messages("我们聊过谁？"))
         assert "室友叫寒露" in payload and "我叫寒露" not in payload and "用户叫寒露" not in payload
+
+
+def _check_topic_change(path, before, changes, *, summary, expected, query, stale,
+                        keep_history, keep_summary, scoped_queries=()):
+    """Exercise real private turns. Collect both readbacks before reporting any mismatch."""
+    question = "我们刚才聊过什么？"
+    history_only, summary_only = "白瓷碗放在窗台上。", "抽屉里还有一枚邮票。"
+
+    def readback(session):
+        store = session.private_memory
+        rows = store.list_recent(100)
+        keys = [r["slot_key"] for r in rows]
+        messages = session.build_chat_messages(question)
+        history = "\n".join(m["content"] for m in messages if m["role"] != "system")
+        system = "\n".join(m["content"] for m in messages if m["role"] == "system")
+        recalled_summary = store.private_recall_text(store.latest_summary()[0])
+        # Compare raw index IDs too. search() can hide stale FTS rows behind its active-row JOIN.
+        checks = {
+            "active facts": (sorted(r["content"] for r in rows), sorted(expected)),
+            "independent named slots": (len(set(keys) - {""}), len(rows)),
+            "legacy generic slots": (set(keys) & {"pref:user_like", "pref:roommate_like"}, set()),
+            "FTS fact IDs": (index_ids(store), sorted(r["id"] for r in rows)),
+        }
+        for q, wanted in ((query, expected), *scoped_queries):
+            checks[f"search({q})"] = (sorted(h.content for h in store.search(q, limit=100)), sorted(wanted))
+        for channel, text, kept in (
+            ("history", history, (history_only, *keep_history)),
+            ("summary", recalled_summary, (summary_only, *keep_summary)),
+            ("system message", system, (summary_only, *keep_summary)),
+        ):
+            checks[f"{channel} leaked"] = (sorted(claim for claim in stale if claim in text), [])
+            checks[f"{channel} missing"] = ([claim for claim in kept if claim not in text], [])
+        return {label: pair for label, pair in checks.items() if pair[0] != pair[1]}
+
+    with opened(path) as s:
+        for utterance in (*before, history_only):
+            say(s, utterance)
+        assert s.private_memory.save_summary("。".join((*summary, summary_only)), len(before) + 1)
+        for utterance in (*changes, question):
+            say(s, utterance)
+        live = readback(s)
+    with opened(path) as s:
+        reopened = readback(s)
+    assert {"live": live, "reopened": reopened} == {"live": {}, "reopened": {}}
+
+
+@pytest.mark.parametrize("who,other", [("我", "室友"), ("室友", "我")], ids=["self", "roommate"])
+@pytest.mark.parametrize("was,now", [("喜欢", "讨厌"), ("讨厌", "喜欢")], ids=["to-dislike", "to-like"])
+def test_item_polarity_switch_keeps_other_person_and_other_items(tmp_path, who, other, was, now):
+    past, current = f"{who}{was}香菜", f"{who}{now}香菜"
+    neighbors = (f"{other}{was}香菜", f"{who}讨厌薄荷", f"{who}喜欢桂花")
+    earlier = (*neighbors, past)
+    # A summarizer speaks about the user in the third person. History keeps the original voice.
+    summary = tuple(t.replace("我", "用户") for t in earlier)
+    _check_topic_change(
+        tmp_path, earlier, (current,), summary=summary, expected=(*neighbors, current),
+        query="香菜 薄荷 桂花", stale={past, summary[-1]}, keep_history=(*neighbors, current),
+        keep_summary=summary[:-1],
+    )
+
+
+@pytest.mark.parametrize("who,other", [("我", "室友"), ("室友", "我")], ids=["self", "roommate"])
+@pytest.mark.parametrize("command", ["请忘掉{}讨厌香菜这件事", "{}不再讨厌香菜了"], ids=["forget", "no-longer"])
+@pytest.mark.parametrize("likes_now", [False, True], ids=["neutral", "already-likes"])
+def test_item_dislike_withdrawal_only_removes_the_named_dislike(tmp_path, who, other, command, likes_now):
+    old, like = f"{who}讨厌香菜", f"{who}喜欢香菜"
+    neighbors = (f"{who}讨厌薄荷", f"{other}讨厌香菜")
+    earlier = (*neighbors, old)
+    summary = tuple(t.replace("我", "用户") for t in earlier)
+    later_likes = (like,) if likes_now else ()
+    stale = {old, summary[-1]}
+    if not likes_now:
+        # No longer disliking something does not assert that the person likes it.
+        stale.update((like, like.replace("我", "用户")))
+    _check_topic_change(
+        tmp_path, earlier, (*later_likes, command.format(who)), summary=summary,
+        expected=(*neighbors, *later_likes), query="薄荷 香菜", stale=stale,
+        keep_history=(*neighbors, *later_likes), keep_summary=summary[:-1],
+    )
+
+
+def test_subjectless_no_longer_disliking_an_item_applies_only_to_self(tmp_path):
+    others = ("室友讨厌香菜", "我讨厌薄荷")
+    _check_topic_change(
+        tmp_path, (*others, "我讨厌香菜"), ("不再讨厌香菜",),
+        summary=("室友讨厌香菜", "用户讨厌薄荷", "用户讨厌香菜"),
+        expected=others, query="香菜 薄荷", stale=("我讨厌香菜", "用户讨厌香菜", "我喜欢香菜", "用户喜欢香菜"),
+        keep_history=others, keep_summary=("室友讨厌香菜", "用户讨厌薄荷"),
+    )
+
+
+@pytest.mark.parametrize("command,forget_plan", [
+    pytest.param("忘掉生日礼物", True, id="birthday-gift"),
+    pytest.param("忘掉我的生日礼物", True, id="my-birthday-gift"),
+    pytest.param("忘掉生日礼物计划", True, id="birthday-gift-plan"),
+    pytest.param("删掉礼物计划", True, id="delete-gift-plan"),
+    pytest.param("忘掉礼物", True, id="gift"),
+    pytest.param("请忘掉生日礼物预算", False, id="budget-only"),
+])
+def test_gift_plan_and_budget_forget_independently(tmp_path, command, forget_plan):
+    plan, budget, preference = "打算买画册当生日礼物", "生日礼物预算260元", "室友喜欢画册"
+    old, kept = (plan, budget) if forget_plan else (budget, plan)
+    _check_topic_change(
+        tmp_path, (plan, budget, preference), (command,), summary=(plan, budget, preference),
+        expected=(kept, preference), query="画册 260", stale=(old,),
+        keep_history=(kept, preference), keep_summary=(kept, preference),
+        scoped_queries=(("生日礼物预算多少？", (budget,) if forget_plan else ()),),
+    )

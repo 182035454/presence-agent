@@ -430,3 +430,106 @@ def test_unknown_old_status_is_not_an_affirmative_event(tmp_path):
         )
 
     stable(tmp_path, check)
+
+
+def _write_v3_preference_history(path, rows):
+    # Use the empty SQLite schema only. The extractor must never decide what v3 originally wrote.
+    store = DomainMemoryStore(path / "private.db")
+    try:
+        with store._conn as db:
+            for seq, (slot, text) in enumerate(rows, 1):
+                event_id = f"ev-v3-{seq}"
+                prefix = "pref:roommate" if slot == "pref:roommate_like" else slot
+                db.execute("""
+                    INSERT INTO memories(id,fact_key,content,source_type,event_id,created_at,slot_key,extractor_version)
+                    VALUES(?,?,?,'private_chat',?,?,?,3)
+                """, (seq, f"{prefix}:{event_id}:0", text, event_id, seq, slot))
+            db.execute("""
+                INSERT INTO slot_events(seq,source_type,slot_key,action,event_id,fact_id,created_at)
+                SELECT id,source_type,slot_key,'add',event_id,id,created_at FROM memories ORDER BY id
+            """)
+            db.execute("UPDATE memories SET event_seq=id")
+            db.execute("""
+                INSERT INTO turns(role,text,turn_id,status,created_at)
+                SELECT 'user',content,id,'user_input',created_at FROM memories ORDER BY id
+            """)
+            db.executemany("INSERT INTO meta(key,value,updated_at) VALUES(?,?,1)", [
+                ("legacy_facts_migration_version", "3"), ("legacy_facts_migrated_max_id", str(len(rows))),
+            ])
+            store._ensure_fts_synced()
+        store.save_summary("。".join(text.replace("我", "用户") for _, text in rows), len(rows))
+    finally:
+        store.close()
+
+
+def _check_migrated_preferences(path, expected, stale):
+    failures = []
+
+    def check(s):
+        d = s.private_memory
+        rows = d.list_recent(80)
+        question = "香菜和薄荷呢？"
+        payload = "\n".join(m["content"] for m in s.build_chat_messages(question))
+        checks = {
+            "active facts": (sorted(r["content"] for r in rows), sorted(expected)),
+            "remaining generic slots": (
+                {r["slot_key"] for r in rows} & {"pref:user_like", "pref:roommate_like"}, set()),
+            "FTS IDs": (
+                [r[0] for r in d._conn.execute("SELECT fact_id FROM memories_fts_v2 ORDER BY fact_id")],
+                sorted(r["id"] for r in rows)),
+            "search": (sorted(h.content for h in d.search(question, limit=80)), sorted(expected)),
+            "prompt leaked": ([claim for claim in stale if claim in payload], []),
+            "prompt missing": ([claim for claim in expected if claim not in payload], []),
+        }
+        failures.append({name: pair for name, pair in checks.items() if pair[0] != pair[1]})
+
+    stable(path, check)  # Also checks that two further opens leave the facts, FTS and ledger unchanged.
+    assert not any(failures), failures
+
+
+@pytest.mark.parametrize("version", ["preledger", "v3"])
+@pytest.mark.parametrize("who,other,family,other_family", [
+    ("我", "室友", "user_like", "roommate_like"), ("室友", "我", "roommate_like", "user_like"),
+], ids=["self", "roommate"])
+@pytest.mark.parametrize("dislike_last", [False, True], ids=["newer-like", "newer-dislike"])
+def test_old_generic_dislike_and_item_like_follow_original_order(tmp_path, version, who, other, family,
+                                                               other_family, dislike_last):
+    dislike = (f"pref:{family}", f"{who}讨厌香菜")
+    like = (f"pref:{family}:香菜", f"{who}喜欢香菜")
+    neighbors = [(f"pref:{other_family}:香菜", f"{other}喜欢香菜"), (f"pref:{family}:薄荷", f"{who}喜欢薄荷")]
+    older, newer = (like, dislike) if dislike_last else (dislike, like)
+    rows = [older, *neighbors, newer]
+    if version == "v3":
+        _write_v3_preference_history(tmp_path, rows)
+    else:
+        old_db(tmp_path, [old(slot, text) for slot, text in rows])
+    _check_migrated_preferences(tmp_path, [text for _, text in [*neighbors, newer]],
+                                {older[1], older[1].replace("我", "用户")})
+
+
+@pytest.mark.parametrize("new_event,keep_like", [("我喜欢香菜", True), ("我不再讨厌香菜了", False)],
+                         ids=["live-like", "live-withdrawal"])
+def test_late_old_generic_dislike_cannot_override_a_newer_live_event(tmp_path, new_event, keep_like):
+    neighbors = ("室友喜欢香菜", "我喜欢薄荷")
+    with opened(tmp_path) as s:
+        for utterance in neighbors:
+            turn(s, utterance)
+        s.private_memory.save_summary("用户讨厌香菜。室友喜欢香菜。", 2)
+        turn(s, new_event)
+        # A delayed import has a larger physical ID but no ledger sequence from the original turn.
+        with s.private_memory._conn as db:
+            db.execute("""
+                INSERT INTO memories(fact_key,content,source_type,event_id,created_at,slot_key,extractor_version)
+                VALUES('old-dislike','我讨厌香菜','private_chat','old-unsequenced',1,'pref:user_like',0)
+            """)
+    expected = (*neighbors, "我喜欢香菜") if keep_like else neighbors
+    _check_migrated_preferences(tmp_path, expected, ("我讨厌香菜", "用户讨厌香菜"))
+
+
+@pytest.mark.parametrize("who,family", [("我", "user_like"), ("室友", "roommate_like")])
+def test_live_dislike_replaces_a_like_in_a_v3_generic_slot(tmp_path, who, family):
+    like, dislike = f"{who}喜欢香菜", f"{who}讨厌香菜"
+    _write_v3_preference_history(tmp_path, [(f"pref:{family}", like)])
+    with opened(tmp_path) as s:
+        turn(s, dislike)
+    _check_migrated_preferences(tmp_path, [dislike], {like, like.replace("我", "用户")})

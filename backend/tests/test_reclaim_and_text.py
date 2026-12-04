@@ -16,6 +16,7 @@ from websockets.asyncio.client import connect
 
 from app import main
 from app import local_stt
+from app import state
 from app.config import Settings
 from app.memory import DomainMemoryStore
 from app.providers import ModelAdapters
@@ -118,6 +119,101 @@ async def inspect_state(address):
 
 def spoken(store):
     return [(row.turn_id, row.text) for row in store.load_recent_turns() if row.role == "assistant"]
+
+
+@pytest.fixture
+def observation_clock(monkeypatch):
+    # Only advance the session's wall clock. Socket and task timeouts keep real time.
+    class Clock:
+        elapsed = 0.0
+
+        def time(self):
+            return 1000.0 + self.elapsed
+
+    clock = Clock()
+    monkeypatch.setattr(state, "time", clock)
+    return clock
+
+
+def test_unaccepted_automatic_observation_expires_at_15_seconds(backend, observation_clock):
+    async def run():
+        async with loopback() as address, tab(address) as (ws, initial):
+            tag = {"obs_id": "auto-unaccepted", "mode_epoch": initial["mode_epoch"]}
+            await send(ws, "obs.begin", **tag, label="杯子")
+            await barrier(ws)
+            observation_clock.elapsed = 14.999
+            await send(ws, "obs.frame", **tag, crop_b64="AQ==")
+            await through(ws, "obs.candidate", **tag)
+            observation_clock.elapsed = 15.001
+            await send(ws, "obs.accept", **tag)
+            frames = await barrier(ws)
+
+            events = [e["kind"] for e in backend.session.event_log if e.get("obs_id") == tag["obs_id"]]
+            assert "obs.expired_ttl" in events and "obs.committed" not in events
+            assert backend.session.turn_id == initial["turn_id"]
+            assert backend.private_memory.count() == backend.public_memory.count() == 0
+            assert not any(f["type"] in TURN_EVENTS for f in frames)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("stop", ["obs.end", "privacy.cut"])
+@pytest.mark.parametrize("elapsed", [14.999, 15.001], ids=["before-ttl", "after-ttl"])
+def test_accepted_automatic_observation_can_reply_until_stopped(
+    backend, monkeypatch, observation_clock, elapsed, stop
+):
+    async def run():
+        release_phrase, processed, after_stop, closed = (asyncio.Event() for _ in range(4))
+        first, delayed, stale = "看见杯子了。", "杯口有一圈蓝色。", "这句出现在观察结束后。"
+
+        async def slow_reply(*args, **kwargs):
+            try:
+                yield first
+                await release_phrase.wait()
+                try:
+                    yield delayed
+                finally:
+                    processed.set()  # The consumer has handled this phrase or closed the iterator.
+                try:
+                    await after_stop.wait()
+                except asyncio.CancelledError:
+                    pass  # An in-flight provider result can arrive during cancellation.
+                yield stale
+            finally:
+                closed.set()
+
+        monkeypatch.setattr(backend.adapters, "generate_reply", slow_reply)
+        async with loopback() as address, tab(address) as (ws, initial):
+            tag = {"obs_id": "auto-accepted", "mode_epoch": initial["mode_epoch"]}
+            await send(ws, "obs.begin", **tag, label="杯子")
+            await send(ws, "obs.frame", **tag, crop_b64="AQ==")
+            await through(ws, "obs.candidate", **tag)
+            await send(ws, "obs.accept", **tag)
+            await through(ws, "segment.text", **tag, text=first)
+            assert backend.private_memory.count() == 1
+
+            observation_clock.elapsed = elapsed
+            release_phrase.set()
+            await asyncio.wait_for(processed.wait(), 3)
+            frames = await barrier(ws)
+            observed = [f["text"] for f in frames
+                        if f["type"] == "segment.text" and f.get("obs_id") == tag["obs_id"]]
+            events = [e["kind"] for e in backend.session.event_log if e.get("obs_id") == tag["obs_id"]]
+            assert observed == [delayed], f"Recorded observation events were {events}"
+            assert "obs.expired_ttl" not in events
+
+            if stop == "obs.end":
+                await send(ws, stop, **tag)
+            else:
+                await send(ws, stop, mode_epoch=tag["mode_epoch"])
+            frames = await barrier(ws)
+            after_stop.set()
+            await asyncio.wait_for(closed.wait(), 3)
+            frames.extend(await barrier(ws))
+            if stop == "privacy.cut":
+                assert any(f["type"] == "mode.state" and f["mode"] == "public" for f in frames)
+            assert not backend.session.can_accept_observation(tag["obs_id"], tag["mode_epoch"])
+            assert not any(f.get("text") == stale for f in frames)
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("action", ["turn.interrupt", "user.message"])

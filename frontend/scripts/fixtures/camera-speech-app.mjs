@@ -66,6 +66,11 @@ function elements(node) {
   return [node, ...Children.toArray(node.props.children).flatMap(elements)];
 }
 
+export function renderedText(children) {
+  return Children.toArray(children).map(child =>
+    isValidElement(child) ? renderedText(child.props.children) : String(child)).join('');
+}
+
 function replaceGlobals(values) {
   const originals = new Map();
   for (const [name, value] of Object.entries(values)) {
@@ -80,7 +85,7 @@ function replaceGlobals(values) {
   };
 }
 
-export async function renderFlow(t, useFlow, { Recognizer, install } = {}) {
+export async function renderFlow(t, useFlow, { Recognizer, AudioContext, install } = {}) {
   const wallStart = 1_700_000_000_000;
   t.mock.timers.enable({ apis: ['Date', 'setInterval', 'setTimeout'], now: wallStart });
   t.mock.method(performance, 'now', () => Date.now() - wallStart);
@@ -102,7 +107,7 @@ export async function renderFlow(t, useFlow, { Recognizer, install } = {}) {
   }
   const browser = Object.assign(new EventTarget(), {
     location: { protocol: 'http:', host: 'fixture.invalid' }, HTMLIFrameElement: class {},
-    SpeechRecognition: Recognizer, navigator: media, requestAnimationFrame, cancelAnimationFrame,
+    SpeechRecognition: Recognizer, AudioContext, navigator: media, requestAnimationFrame, cancelAnimationFrame,
     setInterval, clearInterval, setTimeout, clearTimeout,
   });
   const document = Object.assign(new EventTarget(), { nodeType: 9, defaultView: browser });
@@ -114,6 +119,7 @@ export async function renderFlow(t, useFlow, { Recognizer, install } = {}) {
     window: browser, document, navigator: media, localStorage: undefined,
     IS_REACT_ACT_ENVIRONMENT: true, requestAnimationFrame, cancelAnimationFrame,
     WebSocket: MemorySocket, fetch: async () => ({ ok: false }),
+    ...(AudioContext && { AudioContext }),
     Worker: class { postMessage() {} terminate() {} },
   });
   let current;
@@ -157,10 +163,11 @@ export async function renderFlow(t, useFlow, { Recognizer, install } = {}) {
   };
 }
 
-export async function mountApp(t, App, { Recognizer, mode = 'private', install } = {}) {
-  const page = await renderFlow(t, App, { Recognizer, install });
+export async function mountApp(t, App, { mode = 'private', initialState = {}, ...options } = {}) {
+  const page = await renderFlow(t, App, options);
+  const find = (predicate, root = page.current()) => elements(root).find(predicate);
   const props = (predicate, description) => {
-    const node = elements(page.current()).find(predicate);
+    const node = find(predicate);
     assert.ok(node, 'App renders ' + description);
     return node.props;
   };
@@ -168,9 +175,46 @@ export async function mountApp(t, App, { Recognizer, mode = 'private', install }
   await act(async () => {
     page.open();
     page.receive({ type: 'mode.state', mode, mode_epoch: 1, turn_id: 0, is_controller: true,
-      provider_mode: 'replay', recent_events: [], last_cut_ms: null });
+      provider_mode: 'replay', recent_events: [], last_cut_ms: null, ...initialState });
   });
-  return { ...page, props, stage: () => props(node => node.type === VrmStage, 'the avatar stage') };
+  return { ...page, find, props, stage: () => props(node => node.type === VrmStage, 'the avatar stage') };
+}
+
+// Only the Web Audio output is fake. PcmPlayer still schedules each PCM buffer,
+// listens for its ended event, and sends its own playback acknowledgment.
+export function playbackDevice() {
+  const starts = [], stops = [];
+  class AudioContext {
+    state = 'running';
+    sampleRate = 24_000;
+    destination = {};
+    get currentTime() { return performance.now() / 1000; }
+    createAnalyser() { return { frequencyBinCount: 128, connect() {}, disconnect() {} }; }
+    createGain() {
+      return { connect() {}, disconnect() {}, gain: {
+        value: 1, setValueAtTime(value) { this.value = value; }, cancelScheduledValues() {}, linearRampToValueAtTime() {},
+      } };
+    }
+    createBuffer(_channels, length, rate) { return { duration: length / rate, copyToChannel() {} }; }
+    createBufferSource() {
+      const source = new EventTarget();
+      let timer;
+      const scheduleEnd = when => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          source.onended?.();
+          source.dispatchEvent(new Event('ended'));
+        }, Math.max(0, Math.round((when - this.currentTime) * 1000)));
+      };
+      return Object.assign(source, {
+        connect() {},
+        start(when) { starts.push(when); scheduleEnd(when + source.buffer.duration); },
+        stop: (when = this.currentTime) => { stops.push(when); scheduleEnd(when); },
+      });
+    }
+    async close() { this.state = 'closed'; }
+  }
+  return { AudioContext, starts, stops };
 }
 
 // Browser callbacks are driven by the test, independently of start/stop/abort.

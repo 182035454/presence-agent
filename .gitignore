@@ -1,4 +1,8 @@
 .env
+.env.*
+!.env.example
+# Only the repository-root template is part of the release.
+*/**/.env.example
 .work/
 backend/data/
 backend/__pycache__/
@@ -9,6 +13,9 @@ frontend/node_modules/
 frontend/dist/
 frontend/public/mmd/*
 !frontend/public/mmd/README.md
+*.pmx
+# The exporter also rejects case variants on case-sensitive filesystems.
+*.[pP][mM][xX]
 *.db
 *.db-wal
 *.db-shm

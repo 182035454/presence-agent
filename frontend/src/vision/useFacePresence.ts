@@ -211,8 +211,6 @@ export function useFacePresence(options: Options) {
       stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 360, frameRate: 24 }, audio: false });
       if (stopped) { stream.getTracks().forEach(track => track.stop()); return; }
       video.srcObject = stream;
-      trackingStartedAt = Date.now();
-      staleTimer = window.setInterval(() => markStaleIfNeeded(Date.now()), 500);
       await video.play();
       const simd = await FilesetResolver.isSimdSupported();
       if (stopped) return;
@@ -223,6 +221,9 @@ export function useFacePresence(options: Options) {
       });
       if (stopped) { detector.close(); return; }
       setState({ ...initial, cameraOn: true, cameraStale: true });
+      // A ready detector must produce its first frame within the freshness window.
+      trackingStartedAt = Date.now();
+      staleTimer = window.setInterval(() => markStaleIfNeeded(Date.now()), 500);
       raf = requestAnimationFrame(tick);
       startObjects();
     }
@@ -243,6 +244,7 @@ export function useFacePresence(options: Options) {
   }, [enabled]);
 
   return { videoRef, state, objectVisible, enabled,
+    clearCameraError: () => setState(prev => ({ ...prev, error: "" })),
     captureForReview: () => { if (enabled && options.modeRef.current === "private") shutterEpoch.current = options.epochRef.current; },
     startCamera: () => { setState(initial); setEnabled(true); },
     stopCamera: () => { setEnabled(false); setState(initial); } };

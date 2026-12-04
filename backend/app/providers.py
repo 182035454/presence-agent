@@ -305,6 +305,7 @@ class ModelAdapters:
         self,
         messages: list[dict[str, str]],
         *,
+        max_tokens: int = 180,
         should_send: Callable[[], bool] | None = None,
         on_http_request: Callable[..., object] | None = None,
     ) -> AsyncIterator[str]:
@@ -321,7 +322,7 @@ class ModelAdapters:
             "model": self.cfg.chat_model,
             "messages": messages,
             "temperature": 0.7,
-            "max_tokens": 180,
+            "max_tokens": max_tokens,
             "stream": True,
         }
         if should_send and not should_send():
@@ -352,10 +353,16 @@ class ModelAdapters:
                         data = line[5:].strip()
                         if data == "[DONE]":
                             break
-                        if data:
-                            choices = json.loads(data).get("choices", [])
-                            if choices and (token := choices[0]["delta"].get("content")):
-                                yield token
+                        if not data:
+                            continue
+                        frame = json.loads(data)
+                        choices = frame.get("choices") if isinstance(frame, dict) else None
+                        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                            continue
+                        delta = choices[0].get("delta")
+                        token = delta.get("content") if isinstance(delta, dict) else None
+                        if isinstance(token, str) and token:
+                            yield token
         except Exception as exc:
             if http_accepted:
                 # HTTP 2xx was received, then streaming/SSE decoding failed mid-body
@@ -380,7 +387,7 @@ class ModelAdapters:
             },
             {"role": "user", "content": f"旧摘要：{previous or '（无）'}\n新增对话：\n{transcript}"},
         ]
-        return "".join([token async for token in self._chat_tokens(messages)]).strip()
+        return "".join([token async for token in self._chat_tokens(messages, max_tokens=420)]).strip()
 
     async def inspect_object(self, label: str, crop_b64: str) -> VisionResult:
         if self.cfg.provider_mode == "replay":

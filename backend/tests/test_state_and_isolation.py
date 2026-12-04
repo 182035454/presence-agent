@@ -1,6 +1,9 @@
 import asyncio
 import json
+from contextlib import closing
 from pathlib import Path
+
+import httpx
 import pytest
 from fastapi import WebSocketDisconnect
 
@@ -15,6 +18,47 @@ def _make_session(tmp_path: Path) -> PresenceSession:
     priv = DomainMemoryStore(tmp_path / "private.db")
     pub = DomainMemoryStore(tmp_path / "public.db")
     return PresenceSession(private_memory=priv, public_memory=pub)
+
+
+async def _inspect_from(peer: str) -> httpx.Response:
+    transport = httpx.ASGITransport(app=main.app, client=(peer, 41001))
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1", trust_env=False) as client:
+        return await client.get("/api/inspect")
+
+
+@pytest.mark.parametrize(("peer", "status"), [
+    ("192.0.2.47", 403), ("127.0.0.1", 200), ("::1", 200),
+], ids=["non-loopback", "ipv4-loopback", "ipv6-loopback"])
+def test_inspect_peer_access_and_private_data_redaction(tmp_path, monkeypatch, peer, status):
+    s = _make_session(tmp_path)
+    with closing(s.private_memory), closing(s.public_memory):
+        monkeypatch.setattr(main, "session", s)
+        monkeypatch.setattr(main, "private_memory", s.private_memory)
+        monkeypatch.setattr(main, "public_memory", s.public_memory)
+        private_turn = "fixture-private-turn-742"
+        private_fact = "fixture-private-fact-813"
+        public_fact = "fixture-public-fact-519"
+        diagnostic = "fixture-upstream-error-365"
+        token = s.claim_initial_controller("fixture-controller")
+        assert token
+        assert s.start_user_turn(private_turn, client_epoch=s.mode_epoch) is not None
+        s.private_memory.add_fact("fixture:private", private_fact, "private_chat", "private-1")
+        s.public_memory.add_fact("fixture:public", public_fact, "public_chat", "public-1")
+        s.cut_to_public(last_full_segment_id=0, local_cut_ms=None)
+        assert s.suspended_private.pending_user_text == private_turn
+        s.log_event("provider.failed", error=f"RuntimeError: {diagnostic}", detail=diagnostic)
+
+        response = asyncio.run(_inspect_from(peer))
+        assert response.status_code == status
+        body = response.json()
+        if status == 403:
+            assert body == {"detail": "Localhost access required"}
+            return
+        assert body["mode"] == "public" and body["suspended_preview"] is None
+        assert body["private_memory_count"] is None
+        assert public_fact in [row["content"] for row in body["public_memories"]]
+        for secret in (private_turn, private_fact, token, diagnostic):
+            assert secret not in response.text
 
 
 def test_public_request_is_identical_across_different_private_secrets(tmp_path: Path):
@@ -354,7 +398,9 @@ def test_controller_permission_reconnect_and_no_private_preview_leak(tmp_path: P
             assert session.mode == "private" and session.mode_epoch == 3
 
             # Neither B's broadcast nor /api/inspect ever leaks private suspended_preview text
-            inspect_payload = await main.inspect_state()
+            response = await _inspect_from("127.0.0.1")
+            assert response.status_code == 200
+            inspect_payload = response.json()
             assert inspect_payload["suspended_preview"] is None
             assert "SECRET-CTRL-99" not in json.dumps(inspect_payload, ensure_ascii=False)
             assert "SECRET-REPLY-99" not in json.dumps(inspect_payload, ensure_ascii=False)
@@ -816,7 +862,9 @@ def test_persisted_controller_survives_session_rebuild_origin_check_and_inspect_
             tid = s2.start_user_turn("绝密暗号PRIVATE-LEAK-777", client_epoch=3)
             assert tid is not None
             await main._stream_turn_reply(ws_a2, tid, 3, failing_sentences(), "private")
-            inspect_payload = await main.inspect_state()
+            response = await _inspect_from("127.0.0.1")
+            assert response.status_code == 200
+            inspect_payload = response.json()
             inspect_blob = json.dumps(inspect_payload, ensure_ascii=False)
             assert "PRIVATE-LEAK-777" not in inspect_blob
             assert "detail" not in inspect_blob

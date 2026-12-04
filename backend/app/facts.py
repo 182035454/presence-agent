@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 _CLAUSE_SPLIT_RE = re.compile(
     r"(?<=[，,。！!？?；;\n])|(?:而且|并且|但是|可是|所以|因此|同时)|(?=另外|顺便)"
-    r"|(?<=[\w])(?=我(?:对|不再对|(?:也|还)?喜欢)|(?:室友|舍友)(?:喜欢|不再喜欢))"
+    r"|(?<=[\w])(?=我(?:对|不再对)|(?:我|室友|舍友)(?:也|还|不再)?(?:喜欢|讨厌))"
 )
 _CLAUSE_TRIM_RE = re.compile(r"^[，,。！!；;\s]+|[，,。！!；;\s]+$")
 _QUESTION_END_RE = re.compile(r"[?？]\s*$")
@@ -17,7 +17,7 @@ _KNOWN_TOPICS = r"生日礼物|生日礼品|生日|礼物|礼品|租房子?|租�
 # An unquoted topic is the noun phrase immediately qualifying a field. A preceding
 # assertion ("我喜欢红茶预算150元") and a time/adverb ("之前定过预算") stay separate.
 _NON_TOPIC = (
-    r"我|你|用户|室友|舍友|本人|自己|她|他|喜欢|偏好|喜好|过敏|忌口|预算|价位|记住|记得|忘|"
+    r"我|你|用户|室友|舍友|本人|自己|她|他|喜欢|不再|讨厌|偏好|喜好|过敏|忌口|预算|价位|记住|记得|忘|"
     r"之前|以前|曾经|目前|最近|现在|刚才|原来|定过|改成|改为|还有|另外|顺便|请问|多少|什么|哪|"
     r"表示|说过|已确认|进行中|是|，|。"
 )
@@ -109,12 +109,14 @@ def topic_query_slots(text: str) -> set[str]:
     return slots
 
 
-def needs_topic_upgrade(slot: str, content: str) -> bool:
-    """Only revisit certified v2 projections whose own text identifies a newly supported slot."""
+def needs_topic_upgrade(slot: str, content: str, *, from_version: int = 2) -> bool:
+    """Revisit a certified broad projection only if its text identifies a newly supported field."""
     if slot not in ("", "pref:budget", "pref:gift", "pref:user_like", "pref:roommate_like"):
         return False
-    return bool(_IDENTITY_RE.search(content) or _TOPIC_PREF_RE.search(content)
-                or any(m["topic"] for m in _BUDGET_SPAN_RE.finditer(content)))
+    if any(m["verb"] == "讨厌" or slot == f"pref:{_item_family(m)}" for m in _ITEM_PREF_RE.finditer(content)):
+        return True
+    return from_version < 3 and bool(_IDENTITY_RE.search(content) or _TOPIC_PREF_RE.search(content)
+                                    or any(m["topic"] for m in _BUDGET_SPAN_RE.finditer(content)))
 _ALLERGY_NEGATE_BEFORE_RE = re.compile(
     r"(?:已经不再|不再|已经不|其实不|并不|现在不|早就?不|没有|不)(?:对|吃|喝)?([\u4e00-\u9fffA-Za-z0-9、和与及]{1,20}?)(?:严重|轻微|有点)?(?:过敏|忌口)"
 )
@@ -134,18 +136,29 @@ _CORRECTION_RE = re.compile(r"(改[成到为]|换[成到为]|不再|其实不|�
 _ROOMMATE_PREF_RE = re.compile(r"(室友|舍友).{0,12}(喜欢|讨厌|爱吃|爱喝|爱|不喜欢|不再喜欢|偏爱|想要)")
 _PRONOUN_PREF_RE = re.compile(r"^(她|他|对方).{0,8}(喜欢|讨厌|爱吃|爱喝|爱|不喜欢|不再喜欢|偏爱|想要)")
 _USER_PREF_RE = re.compile(r"(我|自己).{0,8}(喜欢|爱喝|爱吃|讨厌|不喜欢|不再喜欢|偏爱)")
-_USER_UNLIKE_ITEM_RE = re.compile(
-    r"(?:我|自己|本人)?(?:已经不再|不再|已经不|其实不|现在不|早就?不|不)(?:怎么|太|再)?(?:喜欢|爱喝|爱吃|偏爱)(?:喝|吃|看|玩)?([\u4e00-\u9fffA-Za-z0-9、和与及]{1,16})"
+_PREF_MOD = r"(?:也|还|都|特别|非常|挺|蛮|比较|最|更|很|平时|最近|一直|现在|目前|其实|已经|以前)*"
+_PREF_NEG = r"(?:不再|早就?不|不)(?:怎么|太|再)?"
+_ITEM_PREF_RE = re.compile(
+    rf"(?:(?P<owner>{_OWNER}|她|他|对方)\s*{_PREF_MOD}|^(?:已经)?(?=不再))"
+    rf"\s*(?P<neg>{_PREF_NEG})?(?P<verb>喜欢|爱喝|爱吃|偏爱|讨厌)(?:喝|吃|看|玩)?\s*"
+    r"(?P<items>[\u4e00-\u9fffA-Za-z0-9、和与及]{1,16})"
 )
-_USER_LIKE_ITEM_RE = re.compile(
-    r"(?:我|自己|本人)(?:也|还|都|特别|非常|挺|蛮|比较|最)?(?:喜欢|爱喝|爱吃|偏爱)(?:喝|吃|看|玩)?([\u4e00-\u9fffA-Za-z0-9、和与及]{1,16})"
-)
-_ROOMMATE_UNLIKE_ITEM_RE = re.compile(
-    r"(?:室友|舍友|她|他|对方)[^，,。！!？?；;\n]{0,6}?(?:已经不再|不再|已经不|其实不|现在不|早就?不|不)(?:怎么|太|再)?(?:喜欢|爱喝|爱吃|偏爱)(?:喝|吃|看|玩)?([\u4e00-\u9fffA-Za-z0-9、和与及]{1,16})"
-)
-_ROOMMATE_LIKE_ITEM_RE = re.compile(
-    r"(?:室友|舍友|她|他|对方)[^，,。！!？?；;\n]{0,6}?(?:也|还|都|特别|非常|挺|蛮|比较|最)?(?:喜欢|爱喝|爱吃|偏爱)(?:喝|吃|看|玩)?([\u4e00-\u9fffA-Za-z0-9、和与及]{1,16})"
-)
+_OPPOSITE_FAMILY = {"user_like": "user_dislike", "user_dislike": "user_like",
+                    "roommate_like": "roommate_dislike", "roommate_dislike": "roommate_like"}
+
+
+def opposite_preference_slot(slot: str) -> str:
+    parts = slot.split(":", 2)
+    if len(parts) == 3 and parts[0] == "pref" and parts[1] in _OPPOSITE_FAMILY:
+        return f"pref:{_OPPOSITE_FAMILY[parts[1]]}:{parts[2]}"
+    return ""
+
+
+def _item_family(match: re.Match) -> str:
+    owner = "roommate" if match["owner"] in ("室友", "舍友", "她", "他", "对方") else "user"
+    return owner + ("_dislike" if match["verb"] == "讨厌" else "_like")
+
+
 _PREF_ITEM_TRIM_RE = re.compile(r"(?:了|啦|呀|啊|吧|呢|的)+$")
 _GIFT_RE = re.compile(r"(生日|礼物|惊喜|送给|送她|送他|猫猫杯|挑个|挑生日)")
 _SCHEDULE_RE = re.compile(r"(明天|后天|下周|周末|月底|面试|考试|答辩|出差)")
@@ -244,10 +257,12 @@ def _forget_target_ops(match: re.Match) -> list[tuple]:
         slot = _topic_pref_slot(pref["topic"], pref["after"] or pref["owner"])
         value = pref.groupdict().get("value")
         return [("forget_value", slot, value)] if value else [("supersede", slot, ())]
-    for pattern, family in ((_USER_LIKE_ITEM_RE, "user_like"), (_ROOMMATE_LIKE_ITEM_RE, "roommate_like")):
-        like = pattern.fullmatch(target)
-        if like:
-            return [("supersede", f"pref:{family}:{item}", ()) for item in _clean_pref_items(like[1])]
+    if re.fullmatch(r"(?:我的?)?(?:生日)?礼[物品](?:计划)?", target):
+        return [("supersede", "pref:gift", ())]
+    preference = _ITEM_PREF_RE.fullmatch(target)
+    if preference and not preference["neg"]:
+        return [("supersede", f"pref:{_item_family(preference)}:{item}", ())
+                for item in _clean_pref_items(preference["items"])]
     allergy = re.fullmatch(r"(?:我|用户|本人)?(?:对)?(.+?)(?:过敏|忌口)", target)
     if allergy:
         return [("supersede", f"pref:allergy:{item}", ()) for item in _clean_allergen_items(allergy[1])]
@@ -360,104 +375,39 @@ def extract_private_fact_ops(
         )
         matched_detail = False
 
-        # 4. Roommate preference (target-specific slots)
-        if _ROOMMATE_PREF_RE.search(non_budget_clause) or (
-            mentions_roommate and _PRONOUN_PREF_RE.search(non_budget_clause)
-        ):
-            rm_working = non_budget_clause
-            rm_revoked = False
-            for m in list(_ROOMMATE_UNLIKE_ITEM_RE.finditer(rm_working)):
-                for item in _clean_pref_items(m.group(1)):
-                    ops.append(("supersede", f"pref:roommate_like:{item}", (item,)))
-                    rm_revoked = True
-            rm_working = _ROOMMATE_UNLIKE_ITEM_RE.sub(" ", rm_working).strip()
+        # A negation withdraws only the named attitude. An affirmative statement
+        # replaces its opposite for this person and item in the same transaction.
+        for pref in _ITEM_PREF_RE.finditer(non_budget_clause):
+            if pref["owner"] in ("她", "他", "对方") and not mentions_roommate:
+                continue
+            family = _item_family(pref)
+            actor = "室友" if family.startswith("roommate_") else "我"
+            verb = "讨厌" if pref["verb"] == "讨厌" else "喜欢"
+            for item in _clean_pref_items(pref["items"]):
+                slot = f"pref:{family}:{item}"
+                if pref["neg"]:
+                    ops.append(("supersede", slot, (item,)))
+                else:
+                    ops.append(("supersede", opposite_preference_slot(slot), (item,)))
+                    ops.append(("add", f"{slot}:{event_id}:{idx}", f"{actor}{verb}{item}", slot, ()))
+                matched_detail = has_structured = True
 
-            rm_added = False
-            for m in _ROOMMATE_LIKE_ITEM_RE.finditer(rm_working):
-                for item in _clean_pref_items(m.group(1)):
-                    ops.append(
-                        (
-                            "add",
-                            f"pref:roommate_like:{item}:{event_id}:{idx}",
-                            f"室友喜欢{item}",
-                            f"pref:roommate_like:{item}",
-                            (),
-                        )
-                    )
-                    rm_added = True
+        if not matched_detail:
+            roommate = _ROOMMATE_PREF_RE.search(non_budget_clause) or (
+                mentions_roommate and _PRONOUN_PREF_RE.search(non_budget_clause))
+            if roommate or _USER_PREF_RE.search(non_budget_clause):
+                family = "roommate_like" if roommate else "user_like"
+                content = re.sub(r"^(?:她|他|对方)", "室友", non_budget_clause) if roommate else non_budget_clause
+                slot = "" if is_additive else f"pref:{family}"
+                ops.append(("add", f"pref:{family}:{event_id}:{idx}", content, slot, ()))
+                matched_detail = has_structured = True
 
-            if not rm_revoked and not rm_added:
-                rm_content = non_budget_clause
-                if not re.search(r"(室友|舍友)", rm_content):
-                    rm_content = re.sub(r"^(?:她|他|对方)", "室友", rm_content)
-                slot = "" if is_additive else "pref:roommate_like"
-                ops.append(
-                    (
-                        "add",
-                        f"pref:roommate:{event_id}:{idx}",
-                        rm_content,
-                        slot,
-                        ("室友喜欢", "舍友喜欢", "室友讨厌") if slot else (),
-                    )
-                )
-            matched_detail = True
-            has_structured = True
-
-        # 5. Gift plan (independent of budget)
-        if _GIFT_RE.search(non_budget_clause) and not any(
-            pattern.fullmatch(non_budget_clause)
-            for pattern in (_USER_LIKE_ITEM_RE, _USER_UNLIKE_ITEM_RE, _ROOMMATE_LIKE_ITEM_RE, _ROOMMATE_UNLIKE_ITEM_RE)
-        ):
+        # A preference for a gift item is not itself a gift plan.
+        if _GIFT_RE.search(non_budget_clause) and not _ITEM_PREF_RE.fullmatch(non_budget_clause):
             slot = "" if is_additive else "pref:gift"
-            ops.append(
-                (
-                    "add",
-                    f"pref:gift:{event_id}:{idx}",
-                    non_budget_clause,
-                    slot,
-                    ("生日", "礼物", "猫猫杯") if slot else (),
-                )
-            )
-            matched_detail = True
-            has_structured = True
-
-        # 6. User preference (target-specific slots)
-        if not _ROOMMATE_PREF_RE.search(non_budget_clause) and _USER_PREF_RE.search(non_budget_clause):
-            pref_working = non_budget_clause
-            revoked_any = False
-            for m in list(_USER_UNLIKE_ITEM_RE.finditer(pref_working)):
-                for item in _clean_pref_items(m.group(1)):
-                    ops.append(("supersede", f"pref:user_like:{item}", (item,)))
-                    revoked_any = True
-            pref_working = _USER_UNLIKE_ITEM_RE.sub(" ", pref_working).strip()
-
-            added_any = False
-            for m in _USER_LIKE_ITEM_RE.finditer(pref_working):
-                for item in _clean_pref_items(m.group(1)):
-                    ops.append(
-                        (
-                            "add",
-                            f"pref:user_like:{item}:{event_id}:{idx}",
-                            f"我喜欢{item}",
-                            f"pref:user_like:{item}",
-                            (),
-                        )
-                    )
-                    added_any = True
-
-            if not revoked_any and not added_any:
-                slot = "" if is_additive else "pref:user_like"
-                ops.append(
-                    (
-                        "add",
-                        f"pref:user_like:{event_id}:{idx}",
-                        non_budget_clause,
-                        slot,
-                        ("我喜欢", "我爱喝", "我爱吃") if slot else (),
-                    )
-                )
-            has_structured = True
-            matched_detail = True
+            ops.append(("add", f"pref:gift:{event_id}:{idx}", non_budget_clause, slot,
+                        ("生日", "礼物", "猫猫杯") if slot else ()))
+            matched_detail = has_structured = True
 
         # 7. Schedule / general facts (or preserved unrelated clauses during legacy compound-row migration)
         if not matched_detail:
@@ -492,7 +442,7 @@ def fact_value(slot: str, content: str) -> str:
         m = _IDENTITY_RE.search(content)
     elif slot.startswith("pref:preference:"):
         m = _TOPIC_PREF_RE.search(content)
-    elif slot.startswith(("pref:user_like:", "pref:roommate_like:", "pref:allergy:")):
+    elif slot.startswith("pref:allergy:") or opposite_preference_slot(slot):
         return slot.split(":", 2)[2]
     else:
         return content.strip()
@@ -523,9 +473,9 @@ class RecallRules:
         return current is not None and not same_value(slot, value, current)
 
 
-_RECALL_LIKE = re.compile(
-    rf"(?:(?P<owner>{_OWNER}|您|你|她|他|对方)(?:也|还|都|最|特别|非常|比较|更)?)?"
-    rf"(?:{_LIKE})(?:喝|吃|看|玩)?(?P<items>(?:(?!(?:{_OWNER})(?:也|还)?(?:{_LIKE}))[\w·、-])+)"
+_RECALL_PREF = re.compile(
+    rf"(?:(?P<owner>{_OWNER}|您|你|她|他|对方)\s*{_PREF_MOD}\s*)?(?P<neg>{_PREF_NEG})?"
+    rf"(?P<verb>{_LIKE}|讨厌)(?:喝|吃|看|玩)?\s*(?P<items>(?:(?!(?:{_OWNER}){_PREF_MOD}(?:{_LIKE}|讨厌))[\w·、-])+)"
 )
 _RECALL_CLAUSES = re.compile(r"([^，,。；;！？!?\n]+)([，,。；;！？!?\n]*)")
 _RECALL_JOIN = re.compile(r"(而且|并且|但是|可是|所以|因此|同时)")
@@ -561,8 +511,9 @@ def _recall_clause(clause: str, rules: RecallRules) -> str:
     if any(part in rules.withdrawn_text or extract_private_forget_ops(part) is not None for part in wrappers):
         return ""
 
-    def filter_items(m: re.Match, group: str | int, family: str, items: list[str]) -> str:
-        kept = [item for item in items if f"pref:{family}:{item}" not in rules.inactive]
+    def filter_items(m: re.Match, group: str | int, family: str, items: list[str], negated=False) -> str:
+        kept = [item for item in items if (slot := f"pref:{family}:{item}") not in rules.inactive
+                and not (negated and slot in rules.active)]
         if len(kept) == len(items):
             return m[0]
         if not kept:
@@ -570,9 +521,8 @@ def _recall_clause(clause: str, rules: RecallRules) -> str:
         start, end = m.span(group)
         return m[0][:start - m.start()] + "和".join(kept) + m[0][end - m.start():]
 
-    def likes(m: re.Match) -> str:
-        family = "roommate_like" if m["owner"] in ("室友", "舍友", "她", "他", "对方") else "user_like"
-        return filter_items(m, "items", family, _clean_pref_items(m["items"]))
+    def preference(m: re.Match) -> str:
+        return filter_items(m, "items", _item_family(m), _clean_pref_items(m["items"]), bool(m["neg"]))
 
     def allergies(m: re.Match) -> str:
         group = 1 if m[1] else 2
@@ -598,11 +548,11 @@ def _recall_clause(clause: str, rules: RecallRules) -> str:
     for m, slot, value in sorted(spans, key=lambda entry: entry[0].start()):
         if m.start() < pos:
             continue
-        out.append(_RECALL_LIKE.sub(likes, _ALLERGY_ITEM_RE.sub(allergies, clause[pos:m.start()])))
+        out.append(_RECALL_PREF.sub(preference, _ALLERGY_ITEM_RE.sub(allergies, clause[pos:m.start()])))
         if not rules.obsolete(slot, value):
             out.append(m[0])
         pos = m.end()
-    out.append(_RECALL_LIKE.sub(likes, _ALLERGY_ITEM_RE.sub(allergies, clause[pos:])))
+    out.append(_RECALL_PREF.sub(preference, _ALLERGY_ITEM_RE.sub(allergies, clause[pos:])))
     result = "".join(out)
     if result != clause and not re.sub(r"【[^】]*】|用户|我的|[\W_]+", "", result):
         return ""

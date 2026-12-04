@@ -6,13 +6,13 @@ from dataclasses import dataclass
 from sqlite3 import Row
 from typing import TYPE_CHECKING, NamedTuple
 
-from .facts import needs_topic_upgrade
+from .facts import needs_topic_upgrade, opposite_preference_slot
 
 if TYPE_CHECKING:
     from .memory import DomainMemoryStore
 
 PRIVATE = "private_chat"
-FACT_VERSION = 3
+FACT_VERSION = 4
 RAW_SLOTS = {"", "pref:budget", "pref:gift", "pref:allergy", "pref:user_like", "pref:roommate_like"}
 
 
@@ -57,10 +57,11 @@ def migrate_private_rows(store: DomainMemoryStore, extractor) -> int:
     ).fetchall()
     if not dirty:
         return 0
-    # A v2 product is already a projection, not another user utterance. Only upgrade
+    # A certified row is already a projection, not another user utterance. Only upgrade
     # still-active rows with explicit new field evidence (including slotless names).
-    certified = [r["id"] for r in dirty if r["extractor_version"] == 2 and (
-        r["status"] != "active" or not needs_topic_upgrade(r["slot_key"], r["content"])
+    certified = [r["id"] for r in dirty if r["extractor_version"] >= 2 and (
+        r["status"] != "active" or not needs_topic_upgrade(r["slot_key"], r["content"],
+                                                           from_version=r["extractor_version"])
     )]
     if certified:
         c.executemany("UPDATE memories SET extractor_version=? WHERE id=?", ((FACT_VERSION, i) for i in certified))
@@ -96,12 +97,17 @@ def migrate_private_rows(store: DomainMemoryStore, extractor) -> int:
 
     for e in events.values():
         observe(e["slot_key"], event_order(e))
+        if e["action"] == "add":
+            # A pre-v4 itemized like also contradicts an older broad dislike.
+            observe(opposite_preference_slot(e["slot_key"]), event_order(e))
     siblings = defaultdict(set)
     retired_without_order = set()
     for r in all_rows.values():
         sk = r["slot_key"]
         if r["id"] not in parent_of:
             observe(sk, row_order(r))
+            if r["event_seq"] is None and r["status"] in ("active", "superseded"):
+                observe(opposite_preference_slot(sk), row_order(r))
             siblings[(r["event_id"], sk, r["content"].strip())].add(r["id"])
         if sk and r["event_seq"] is None and r["status"] != "active":
             retired_without_order.add(sk)
@@ -114,11 +120,11 @@ def migrate_private_rows(store: DomainMemoryStore, extractor) -> int:
             ops, structured = extractor(r["content"], event, preserve_unmatched=True)
             # Older writers also projected a pure preference into the gift slot. Preserve
             # an already materialized same-event pair without replaying either as a new plan.
-            if r["slot_key"] == "pref:gift" and len(ops) == 1 and ops[0][0] == "add":
-                _, _, content, slot, _ = ops[0]
-                if slot.startswith(("pref:user_like:", "pref:roommate_like:")) and siblings.get(
-                    (r["event_id"], slot, content.strip())
-                ) and content.strip() == r["content"].strip():
+            if r["slot_key"] == "pref:gift" and len(ops) == 2 and ops[1][0] == "add":
+                _, _, content, slot, _ = ops[1]
+                if (ops[0][:2] == ("supersede", opposite_preference_slot(slot))
+                        and siblings.get((r["event_id"], slot, content.strip()))
+                        and content.strip() == r["content"].strip()):
                     ops, structured = [], False
         plans[r["id"]] = SourceRow(r, ops, structured, event)
 
@@ -209,7 +215,7 @@ def migrate_private_rows(store: DomainMemoryStore, extractor) -> int:
                 if add and slot.startswith("pref:allergy:") and not source_seq:
                     quarantine(plan, op)
                 continue
-            item_preference = slot.startswith(("pref:allergy:", "pref:roommate_like:", "pref:user_like:"))
+            item_preference = slot.startswith("pref:allergy:") or bool(opposite_preference_slot(slot))
             if (
                 add
                 and not source_seq

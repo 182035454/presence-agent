@@ -30,18 +30,42 @@ import { VrmStage } from "./vrm/VrmStage";
 import type { AvatarSource } from "./vrm/avatarRig";
 
 const defaultVrm: AvatarSource = { format: "vrm", url: "/avatar.vrm", name: "默认 VRM" };
-const localMmd: AvatarSource = { format: "pmx", url: "/mmd/model.pmx", name: "鸣潮 · 莉莉" };
+const localMmd: AvatarSource = { format: "pmx", url: "/mmd/model.pmx", name: "本地 MMD" };
 
 type ProviderHealth = {
   live_ready: boolean;
   is_replay: boolean;
   capabilities?: { local_stt?: boolean };
-  providers: Record<"chat" | "vision" | "tts", { status: string; backend_ready?: boolean; warming?: boolean }>;
+  providers: Record<"chat" | "vision" | "tts", { status: string; error_code?: string; backend_ready?: boolean; warming?: boolean }>;
 };
 
 type MemoryItem = { slot_key: string; content: string };
 
+const providerErrors: Record<string, string> = {
+  missing_key: "未填写服务密钥",
+  auth_rejected: "认证失败，请检查密钥和访问权限",
+  model_not_listed: "服务的模型列表中没有配置的模型",
+  tls_required: "带密钥的远程连接需要 HTTPS 或 WSS",
+  missing_key_synthetic_fallback: "未填写百炼语音密钥，已改用离线节奏音",
+  invalid_endpoint: "服务地址格式有误",
+  timeout: "服务响应超时",
+  connection_failed: "连接失败，请检查服务是否启动及地址是否正确",
+  health_rejected: "服务拒绝了健康检查",
+  invalid_health: "健康检查没有返回有效的就绪状态",
+  invalid_mode: "运行模式配置有误",
+  invalid_tts_provider: "语音服务类型配置有误",
+  invalid_model_or_voice: "模型名或音色配置有误",
+  non_loopback: "当前模式只允许连接本机服务",
+  redirect_refused: "服务返回了重定向，请检查接口地址",
+  endpoint_rejected: "服务拒绝了接口探测，请检查接口路径",
+  handshake_rejected: "语音服务拒绝了 WebSocket 握手",
+  invalid_handshake: "语音服务的 WebSocket 握手响应无效",
+  invalid_catalog: "无法解析服务返回的模型列表",
+  catalog_too_large: "服务返回的模型列表过大",
+};
+
 function providerLabel(row: ProviderHealth["providers"]["tts"]) {
+  if (row.error_code && Object.hasOwn(providerErrors, row.error_code)) return providerErrors[row.error_code];
   if (row.warming) return "语音引擎预热中";
   if (row.backend_ready === false) return "门房已连接，语音引擎待启动";
   const labels: Record<string, string> = {
@@ -222,6 +246,18 @@ export default function App() {
     setTurnError("");
   }, [clearPlaybackUi, closeMemory]);
 
+  const finishObservation = useCallback(() => {
+    const obs = observation.current;
+    if (!obs) return;
+    window.clearTimeout(photoTimer.current);
+    observation.current = null;
+    setLooking(false);
+    if (gazeRef.current.glanceMode === "object") {
+      gazeRef.current = { x: 0, y: 0, leanIn: 0, glanceMode: "user" };
+    }
+    send({ type: "obs.end", obs_id: obs.id, mode_epoch: obs.epoch });
+  }, [send]);
+
   const sendText = useCallback((value: string, epoch: number) => {
     const text = value.trim();
     if (!text || epoch !== epochRef.current || wsRef.current?.readyState !== WebSocket.OPEN) return false;
@@ -244,15 +280,13 @@ export default function App() {
     clearPlaybackUi(true);
     playerRef.current?.unlock();
     if (!send({ type: "user.message", text, mode_epoch: epoch })) return false;
-    window.clearTimeout(photoTimer.current);
-    observation.current = null;
-    setLooking(false);
+    finishObservation();
     firstSpeech.start(epoch, invalidatedFloor);
     performanceTrack.waitForSpeech();
     const mode = modeRef.current;
     setMessages((prev) => [...prev, { id: crypto.randomUUID(), role: "user", text, mode }]);
     return true;
-  }, [send, clearPlaybackUi, interrupt, performanceTrack, firstSpeech]);
+  }, [send, clearPlaybackUi, interrupt, performanceTrack, firstSpeech, finishObservation]);
 
   const speech = useHoldSpeech(sendText, {
     localSttReady: health?.capabilities?.local_stt === true,
@@ -280,7 +314,8 @@ export default function App() {
   const manualInterrupt = useCallback(() => {
     handsFree.discardUtterance();
     interrupt();
-  }, [handsFree, interrupt]);
+    if (observation.current?.manual) finishObservation();
+  }, [handsFree, interrupt, finishObservation]);
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !event.repeat && !event.isComposing) manualInterrupt();
@@ -312,18 +347,14 @@ export default function App() {
   const endObject = useCallback(() => {
     const obs = observation.current;
     if (!obs) return;
-    window.clearTimeout(photoTimer.current);
-    observation.current = null;
-    setLooking(false);
     if (obs.turnId !== undefined && obs.epoch === epochRef.current && obs.turnId === lastKnownTurnIdRef.current
         && obs.turnId > minAcceptedTurnIdRef.current) {
       performanceTrack.stopTurn({ mode_epoch: obs.epoch, turn_id: obs.turnId });
       minAcceptedTurnIdRef.current = obs.turnId;
       clearPlaybackUi();
     }
-    send({ type: "obs.end", mode_epoch: obs.epoch, obs_id: obs.id });
-    gazeRef.current = { x: 0, y: 0, leanIn: 0, glanceMode: "user" };
-  }, [send, performanceTrack, clearPlaybackUi]);
+    finishObservation();
+  }, [performanceTrack, clearPlaybackUi, finishObservation]);
 
   const beginObject = useCallback((label: string, jpeg: string, manual = false) => {
     if (modeRef.current !== "private" || !isControllerRef.current) return;
@@ -394,7 +425,7 @@ export default function App() {
     gazeRef.current = { x: calibrated.x, y: 0.05, leanIn: 0, glanceMode: "bystander" };
   }, [cancelSpeech, endObject, purgePrivateUi, send, performanceTrack, handsFree]);
 
-  const { videoRef, state: faceState, objectVisible, enabled: cameraEnabled, startCamera, stopCamera, captureForReview } = useFacePresence({
+  const { videoRef, state: faceState, objectVisible, enabled: cameraEnabled, startCamera, stopCamera, clearCameraError, captureForReview } = useFacePresence({
     modeRef,
     epochRef,
     mirrored,
@@ -444,9 +475,7 @@ export default function App() {
       if (turn !== doneTurn || pendingSegmentsRef.current.size > 0) return;
       const obs = observation.current;
       if (obs?.manual && obs.turnId === turn) {
-        observation.current = null;
-        send({ type: "obs.end", obs_id: obs.id, mode_epoch: obs.epoch });
-        setLooking(false);
+        finishObservation();
       }
       firstSpeech.finish();
       setSpeaking(false);
@@ -712,7 +741,7 @@ export default function App() {
       player.dispose();
       ws.close();
     };
-  }, [connectionAttempt, cancelSpeech, endObject, objectVisible, purgePrivateUi, send, performanceTrack, clearPlaybackUi, firstSpeech, stopWaitingTurn, closeMemory, handsFree]);
+  }, [connectionAttempt, cancelSpeech, endObject, objectVisible, purgePrivateUi, send, performanceTrack, clearPlaybackUi, firstSpeech, stopWaitingTurn, closeMemory, handsFree, finishObservation]);
 
   const sendMessage = (textOverride?: string) => {
     if (sendText(textOverride ?? input, epochRef.current)) {
@@ -756,12 +785,8 @@ export default function App() {
 
   const handleSimulateMug = () => {
     playerRef.current?.unlock();
-    const obsId = beginObject("猫猫杯", "", true);
-    if (!obsId) return;
+    if (!beginObject("猫猫杯", "", true)) return;
     gazeRef.current = { x: -0.55, y: -0.05, leanIn: 0.85, glanceMode: "object" };
-    window.setTimeout(() => {
-      if (observation.current?.id === obsId) endObject();
-    }, 3200);
   };
 
   const handleVrmFile = (file: File) => {
@@ -1028,7 +1053,7 @@ export default function App() {
                 {calibration ? "视线已校准" : "视线校准"}
               </button>
               {hasLocalMmd && (
-                <button aria-pressed={source === localMmd} onClick={() => setSource(localMmd)}>鸣潮 · 莉莉</button>
+                <button aria-pressed={source === localMmd} onClick={() => setSource(localMmd)}>{localMmd.name}</button>
               )}
               <button aria-pressed={source === defaultVrm} onClick={() => setSource(defaultVrm)}>默认 VRM</button>
               <label className="file-btn">
@@ -1106,13 +1131,16 @@ export default function App() {
 
       {/* Webcam PiP preview */}
       <div className={`cam-pip ${faceState.cameraOn || faceState.error ? "active" : ""}`}>
-        <video ref={videoRef} muted playsInline className={mirrored ? "mirrored" : undefined} />
+        <video ref={videoRef} muted playsInline hidden={!faceState.cameraOn} className={mirrored ? "mirrored" : undefined} />
         {faceState.cameraOn && (
           <div className="cam-caption">
             人脸：{faceState.faceCount} · x={calibratedPrimary.x}
           </div>
         )}
-        {faceState.error && <div className="cam-error">{faceState.error}</div>}
+        {faceState.error && <div className="cam-error">
+          <span>{faceState.error}</span>
+          <button type="button" aria-label="关闭摄像头错误提示" onClick={clearCameraError}>关闭提示</button>
+        </div>}
       </div>
 
       {/* Bottom interaction dock */}
@@ -1190,7 +1218,9 @@ export default function App() {
           </button>
         </form>
         <div className="conversation-status" role={turnError ? "alert" : "status"}>
-          {turnError || speech.error || (audioBlocked ? "浏览器暂停了声音，点击页面即可继续播放。"
+          {turnError || speech.error || (connected && !isController && snapshot.mode === "private" && snapshot.controller_online !== false
+            ? (snapshot.controller_online ? "另一标签页正在主控私聊。请切回原标签页，或关闭它后在这里接管。" : "正在确认主控状态。可先切回原标签页，原主控离线后可在这里接管。")
+            : audioBlocked ? "浏览器暂停了声音，点击页面即可继续播放。"
             : voiceStatus || (speech.transcribing ? "正在本机听写…" : looking ? "正在看你展示的东西…"
             : waitPhase === "preparing" && liveSubtitle ? waitText : idleVoiceHint))}
         </div>

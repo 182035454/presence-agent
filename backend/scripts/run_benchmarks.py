@@ -1,6 +1,6 @@
 """Reproducible, strictly gated benchmark suite for Presence Agent.
 
-Runs four verifiable experiments in completely isolated temporary directories
+Runs the full backend pytest suite and four experiments in isolated temporary directories
 (NEVER touches real backend/data/*.db or .env):
 1. 200-order randomized dual-canary privacy isolation replay + persisted restart/controller checks
 2. 30-trial real loopback TCP WebSocket privacy.cut latency with valid 24kHz PCM16 frames,
@@ -131,40 +131,71 @@ def verify_privacy_junit(
     }
 
 
-def run_privacy_suite() -> dict[str, object]:
+def _run_isolated_pytest(paths, read_junit):
     t0 = time.perf_counter()
     with tempfile.TemporaryDirectory(prefix="presence-pytest-iso-") as tmp_dir:
-        junit_path = Path(tmp_dir) / "privacy_junit.xml"
+        junit_path = Path(tmp_dir) / "results.xml"
         iso_env = dict(os.environ)
         # Never allow external PYTEST_ADDOPTS to silently filter/deselect required replay tests
         iso_env.pop("PYTEST_ADDOPTS", None)
         iso_env["PRESENCE_SKIP_DOTENV"] = "1"
+        iso_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        iso_env["PYTHONIOENCODING"] = "utf-8"
         iso_env["DATA_DIR"] = str(Path(tmp_dir) / "data")
         iso_env["PROVIDER_MODE"] = "replay"
         iso_env["TTS_PROVIDER"] = "synthetic"
         proc = subprocess.run(
             [
                 sys.executable,
+                "-B",
                 "-m",
                 "pytest",
+                "-p", "no:cacheprovider",
+                "--basetemp", str(Path(tmp_dir) / "pytest"),
                 "-o",
                 "addopts=",
                 f"--junitxml={junit_path}",
-                "tests/test_replay_200.py",
-                "tests/test_state_and_isolation.py",
+                *paths,
                 "-q",
             ],
             cwd=str(BACKEND_DIR),
             env=iso_env,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
         )
-        junit = verify_privacy_junit(junit_path)
-    elapsed_s = time.perf_counter() - t0
+        junit = read_junit(junit_path)
     summary_line = next(
         (line.strip() for line in reversed(proc.stdout.splitlines()) if "passed" in line or "failed" in line),
         proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else "",
     )
+    return proc, junit, summary_line, round(time.perf_counter() - t0, 2)
+
+
+def run_full_suite() -> dict[str, object]:
+    def counts(path):
+        cases = ET.parse(path).iter("testcase") if path.is_file() else ()
+        result = dict(passed=0, failed=0, errors=0, skipped=0)
+        for case in cases:
+            for tag, key in (("error", "errors"), ("failure", "failed"), ("skipped", "skipped")):
+                if case.find(tag) is not None:
+                    result[key] += 1
+                    break
+            else:
+                result["passed"] += 1
+        return result
+
+    proc, junit, summary, seconds = _run_isolated_pytest(["tests"], counts)
+    # A clean portfolio bundle omits the exporter. Its explicitly skipped packaging
+    # checks remain visible in the totals. The privacy gate below permits no skips.
+    ok = (proc.returncode == 0 and junit["passed"] > 0 and not junit["failed"] and not junit["errors"]
+          and "deselected" not in proc.stdout.lower())
+    return {**junit, "ok": ok, "elapsed_s": seconds, "summary": summary}
+
+
+def run_privacy_suite() -> dict[str, object]:
+    proc, junit, summary_line, elapsed_s = _run_isolated_pytest(
+        ["tests/test_replay_200.py", "tests/test_state_and_isolation.py"], verify_privacy_junit)
     has_deselected = "deselected" in proc.stdout.lower() or "skipped" in proc.stdout.lower()
     ok = proc.returncode == 0 and bool(junit["ok"]) and not has_deselected
     passed_orders = int(junit["passed_orders"])
@@ -432,11 +463,13 @@ async def run_long_context_60_turns_benchmark() -> dict[str, object]:
 
         for turn in range(1, 36):
             if turn == 5:
-                text = "我想给室友小林挑生日猫猫杯，她喜欢橘猫，预算200元以内。"
+                text = "我想给室友小林挑生日猫猫杯，她喜欢橘猫，挑礼物的预算200元以内。"
             elif turn == 12:
                 text = "对了，我对海鲜过敏，聚餐千万别点虾蟹。"
+            elif turn == 20:
+                text = "租房预算1800元。"
             elif turn == 35:
-                text = "预算改成150元以内吧，最近手头紧一点。"
+                text = "挑礼物的预算改成150元以内吧，最近手头紧一点。"
             else:
                 text = f"第{turn}轮日常闲聊：今天复习线性代数和系统设计，进度还算顺利。"
             tid = s1.start_user_turn(text, client_epoch=s1.mode_epoch)
@@ -475,12 +508,16 @@ async def run_long_context_60_turns_benchmark() -> dict[str, object]:
                     await s2.private_summary_task
 
             budget_hits = s2.private_memory.search("挑礼物的预算多少钱")
+            rent_hits = s2.private_memory.search("租房预算多少")
             roommate_hits = s2.private_memory.search("室友喜欢什么")
             allergy_hits = s2.private_memory.search("我有什么忌口过敏")
             unrelated_hits = s2.private_memory.search("火星轨道周期是多少天")
             all_active_facts = s2.private_memory.list_recent(50)
 
             budget_new_recalled = any("150" in h.content for h in budget_hits)
+            budgets_separate = (any("1800" in h.content for h in rent_hits)
+                                and all("150" not in h.content for h in rent_hits)
+                                and all("1800" not in h.content for h in budget_hits))
             budget_old_suppressed = all("200" not in r["content"] for r in all_active_facts)
             roommate_recalled = any("橘猫" in h.content for h in roommate_hits)
             allergy_recalled = any("海鲜过敏" in h.content for h in allergy_hits)
@@ -490,7 +527,7 @@ async def run_long_context_60_turns_benchmark() -> dict[str, object]:
             s2.start_user_turn("你们刚才在聊什么？", client_epoch=s2.mode_epoch)
             pub_msgs = s2.build_chat_messages("你们刚才在聊什么？")
             pub_blob = json.dumps(pub_msgs, ensure_ascii=False)
-            public_zero_leak = all(secret not in pub_blob for secret in ("小林", "橘猫", "150", "200", "海鲜过敏"))
+            public_zero_leak = all(secret not in pub_blob for secret in ("小林", "橘猫", "150", "200", "1800", "海鲜过敏"))
             public_no_priv_count = snap["private_memory_count"] is None
             summary_text, covered = s2.private_memory.latest_summary()
             real_compactions = s2.private_memory.summary_count()
@@ -502,6 +539,7 @@ async def run_long_context_60_turns_benchmark() -> dict[str, object]:
     ok = all([
         restored_history_len > 0,
         budget_new_recalled,
+        budgets_separate,
         budget_old_suppressed,
         roommate_recalled,
         allergy_recalled,
@@ -521,6 +559,7 @@ async def run_long_context_60_turns_benchmark() -> dict[str, object]:
         "max_input_units": max_input_units,
         "peak_prompt_units": peak_prompt_units,
         "budget_new_recalled": budget_new_recalled,
+        "budgets_separate": budgets_separate,
         "budget_old_suppressed": budget_old_suppressed,
         "roommate_recalled": roommate_recalled,
         "allergy_recalled": allergy_recalled,
@@ -535,10 +574,17 @@ def render_markdown(
     ws_cut: dict[str, object],
     vision: dict[str, object],
     longctx: dict[str, object],
+    full_suite: dict[str, object] | None = None,
 ) -> str:
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     mem_pct = round(100.0 * int(ws_cut["clean_mem_truncations"]) / int(ws_cut["trials"]), 1)
     db_pct = round(100.0 * int(ws_cut["clean_db_truncations"]) / int(ws_cut["trials"]), 1)
+    full_result = (f"{full_suite['passed']} 通过，{full_suite['failed']} 失败，{full_suite['errors']} 错误，"
+                   f"{full_suite['skipped']} 跳过（{full_suite['elapsed_s']} s）" if full_suite else "未运行")
+    privacy_detail = ""
+    if "junit" in privacy:
+        privacy_detail = (f"{privacy['replay_orders']} 组共 {privacy['replay_runs']} 次暗号回放，"
+                          f"{privacy['junit']['state_tests']} 项状态隔离测试，")
     return f"""# Presence Agent 自动化实测基准报告
 
 - **生成时间**：{now}
@@ -547,19 +593,20 @@ def render_markdown(
 - **复现命令**：
   ```powershell
   cd backend
-  .\\.venv\\Scripts\\python.exe scripts/run_benchmarks.py
+  .\\.venv\\Scripts\\python.exe -B scripts/run_benchmarks.py
   ```
 - **口径说明**：本报告严格区分**本机实测指标**与**合成离线回放/公式估算指标**；任一验收门槛失败，脚本返回非零退出码。
 
 ---
 
-## 1. 隐私防泄密与隔离回归（实测）
+## 1. 后端全量回归与隐私回放专项
 
-运行固定种子 `20261201` 的 **200 组随机乱序双暗号对照回放**（400 次独立 HTTP 边界校验）以及 **重启持久化、单主控重连、积压分批摘要、提问/过敏原/旧库兼容、出网守卫与半句门禁** 专项测试：
+先在临时库运行全部后端测试，再用独立临时库重跑隐私专项。专项用例已包含在全量统计中。专项核对 JUnit 中的 200 个乱序编号并检查状态隔离用例数。缺少回放编号、出现失败、跳过或筛除用例，都会使专项失败。固定种子为 `20261201`，每个编号用两套私密暗号分别核验公开 HTTP 请求体。
 
 | 指标 | 实测结果 |
 |---|---|
-| 测试套件结果 | **{privacy['summary']}**（耗时 {privacy['elapsed_s']} s） |
+| 全量后端 pytest 回归 | **{full_result}** |
+| 200 组双暗号隐私回放专项（含状态隔离） | **{privacy['summary']}**（{privacy_detail}耗时 {privacy['elapsed_s']} s） |
 | 200 组双暗号回放公开 HTTP 边界私密泄露数 | **{privacy['leaks']}** |
 | 两套暗号公开请求体字节级一致 | **{"PASS" if privacy["ok"] else "FAIL"}** |
 
@@ -586,14 +633,15 @@ def render_markdown(
 
 ## 3. 60 轮长上下文压测、重启恢复与中文 FTS5 召回（实测）
 
-在真实文件 SQLite 数据库（WAL 模式）上连续执行 **60 轮私聊**（第 5 轮定预算 200、第 12 轮记海鲜过敏、第 35 轮改口预算 150 并模拟进程重启），随后切公开追问：
+在临时 SQLite 文件上使用 WAL 模式进行 **60 轮私聊**。第 5 轮把挑礼物的预算定为 200 元，第 12 轮记录海鲜过敏，第 20 轮另记租房预算 1800 元，第 35 轮把挑礼物的预算改为 150 元。关闭数据库、重新创建会话，再完成剩余轮次，分别查询两项预算，最后切到公开模式追问。
 
 | 指标 | 实测结果 |
 |---|---|
 | 总轮次与实际成功提交的摘要事务数 | {longctx['turns']} 轮 · 实际提交摘要事务 **{longctx['compactions']} 次**（累计覆盖 {longctx['covered_messages']} 条消息） |
-| 进程重启后历史恢复 | 恢复近期 {longctx['restored_history_len']} 条活跃消息（事务悬挂 = {not longctx['no_open_txn']}） |
+| 重开数据库和会话后的历史恢复 | 恢复近期 {longctx['restored_history_len']} 条活跃消息（事务悬挂 = {not longctx['no_open_txn']}） |
 | 输入启发式估算峰值 vs 预算上限（非模型分词器精确计费） | **{longctx['peak_prompt_units']} / {longctx['max_input_units']} 估算单位** |
-| 跨 50 轮 FTS5 召回（新预算 150 / 室友橘猫 / 海鲜过敏） | 新预算={longctx['budget_new_recalled']} · 室友橘猫={longctx['roommate_recalled']} · 过敏={longctx['allergy_recalled']} |
+| 完成第 60 轮后的 FTS5 召回 | 挑礼物的新预算 150 元={longctx['budget_new_recalled']} · 室友喜欢橘猫={longctx['roommate_recalled']} · 海鲜过敏={longctx['allergy_recalled']} |
+| 分别查询挑礼物和租房预算，每个查询只返回本主题的金额 | **{longctx.get('budgets_separate', '未运行')}** |
 | 改口旧值全库屏蔽（旧预算 200 不再出现在任何活跃事实） | **{longctx['budget_old_suppressed']}** |
 | 无关查询零误命中（问“火星轨道周期”） | **{longctx['unrelated_empty']}**（返回 0 条） |
 | 60 轮后切公开模式零泄露 | **{longctx['public_zero_leak']}** |
@@ -615,11 +663,14 @@ def render_markdown(
 
 
 def main_cli() -> None:
-    print("[1/4] Running 200-order dual-canary replay + isolation suite (isolated temp DB)...")
+    print("[1/5] Running the full backend pytest suite (isolated temp DB)...")
+    full = run_full_suite()
+    print(f"      -> ok={full['ok']} {full['summary']}")
+    print("[2/5] Running 200-order dual-canary replay + isolation suite (isolated temp DB)...")
     privacy = run_privacy_suite()
     print(f"      -> ok={privacy['ok']} ({privacy['elapsed_s']}s) {privacy['summary']}")
 
-    print("[2/4] Running 30-trial real loopback TCP WebSocket privacy.cut + cancel/DB verification...")
+    print("[3/5] Running 30-trial real loopback TCP WebSocket privacy.cut + cancel/DB verification...")
     ws_cut = asyncio.run(run_real_ws_cut_benchmark(30))
     print(
         f"      -> ok={ws_cut['ok']} min={ws_cut['min_ms']}ms p50={ws_cut['p50_ms']}ms "
@@ -627,7 +678,7 @@ def main_cli() -> None:
         f"db_clean={ws_cut['clean_db_truncations']}/{ws_cut['trials']} leaks={ws_cut['leaked_old_frames']}"
     )
 
-    print("[3/4] Running 60-turn long-context + restart + FTS5 + override benchmark...")
+    print("[4/5] Running 60-turn long-context + restart + FTS5 + override benchmark...")
     longctx = asyncio.run(run_long_context_60_turns_benchmark())
     print(
         f"      -> ok={longctx['ok']} compactions={longctx['compactions']} "
@@ -636,7 +687,7 @@ def main_cli() -> None:
         f"unrelated_empty={longctx['unrelated_empty']}"
     )
 
-    print("[4/4] Running 120s synthetic debounce replay (334 ticks) & Qwen3-VL 32x32 formula estimate...")
+    print("[5/5] Running 120s synthetic debounce replay (334 ticks) & Qwen3-VL 32x32 formula estimate...")
     vision = run_vision_debounce_and_estimate()
     print(
         f"      -> ok={vision['ok']} ticks={vision['ticks_evaluated']} calls {vision['base_calls']} -> {vision['roi_calls']} "
@@ -644,12 +695,12 @@ def main_cli() -> None:
         f"(-{vision['token_reduction_640_pct']}%)"
     )
 
-    report = render_markdown(privacy, ws_cut, vision, longctx)
+    report = render_markdown(privacy, ws_cut, vision, longctx, full_suite=full)
     out_path = ROOT_DIR / "BENCHMARKS.md"
     out_path.write_text(report, encoding="utf-8")
     print(f"Saved report to {out_path}")
 
-    if not all([privacy["ok"], ws_cut["ok"], longctx["ok"], vision["ok"]]):
+    if not all([full["ok"], privacy["ok"], ws_cut["ok"], longctx["ok"], vision["ok"]]):
         print("BENCHMARK GATE FAILED", file=sys.stderr)
         raise SystemExit(1)
 

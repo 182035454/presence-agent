@@ -158,22 +158,15 @@ function safePublicAssetsPlugin() {
   };
 }
 
+const proxy = {
+  "/ws": { target: "ws://127.0.0.1:8765", ws: true },
+  "/api": { target: "http://127.0.0.1:8765" },
+  "/health": { target: "http://127.0.0.1:8765" },
+};
+
 export default defineConfig({
   publicDir: false,
   plugins: [react(), safePublicAssetsPlugin()],
-  server: {
-    port: 5173,
-    proxy: {
-      "/ws": {
-        target: "ws://127.0.0.1:8765",
-        ws: true,
-      },
-      "/api": {
-        target: "http://127.0.0.1:8765",
-      },
-      "/health": {
-        target: "http://127.0.0.1:8765",
-      },
-    },
-  },
+  server: { port: 5173, proxy },
+  preview: { proxy },
 });

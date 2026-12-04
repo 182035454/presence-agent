@@ -154,6 +154,25 @@ async function debugPanel() {
   check(exposed.length === 0, "Demo controls visible on initial load: " + exposed.join(", "));
 }
 
+async function cameraErrorLayout() {
+  const media = navigator.mediaDevices, getStream = media.getUserMedia;
+  media.getUserMedia = async () => { throw new DOMException("测试摄像头未授权", "NotAllowedError"); };
+  try {
+    await click(button(/打开摄像头/));
+    const pip = select(".cam-pip"), badge = select(".stage-badge");
+    check(visible(pip) && visible(badge), "Expected the camera error and stage badge together");
+    const a = pip.getBoundingClientRect(), b = badge.getBoundingClientRect();
+    check(a.width > 0 && a.height > 0 && b.width > 0 && b.height > 0, "Empty camera or stage rectangle");
+    check(a.top >= b.bottom || a.bottom <= b.top || a.left >= b.right || a.right <= b.left,
+      "Camera error overlaps the stage badge");
+    await click(button(/关闭摄像头错误提示/));
+    check(!visible(pip) && visible(badge), "Dismissing the error should leave the stage badge visible");
+    return "预览上沿与舞台标签下沿相距 " + (a.top - b.bottom) + " CSS px";
+  } finally {
+    media.getUserMedia = getStream;
+  }
+}
+
 // Read status copy from the visible page. An opt-in replay button or an example
 // in the diagnostics panel is not a declaration that the current session is replay.
 function statusCopy() {
@@ -498,6 +517,7 @@ const cases = [
   ["本地语音预热时 overall_ready 与 live_ready 分开显示", warmingHealth,
     { health: providerHealth({ warming: true }) }],
   ["实时服务就绪时展示三个通道的健康状态", readyHealth],
+  ["摄像头错误与舞台标记不重叠，关闭提示保留舞台标记", cameraErrorLayout],
   ["断线清理私聊，同一标签页重连后带原凭证认证", reconnect],
   ["连续断线按 1、2、4、8 秒退避，服务恢复后重置", retryBackoff],
   ["静默模型只提示思考，真正进入合成才提示准备语音", slowModel],

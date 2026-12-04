@@ -197,7 +197,9 @@ async def transcribe(request: Request):
 
 
 @app.get("/api/inspect")
-async def inspect_state() -> dict[str, object]:
+async def inspect_state(request: Request) -> dict[str, object]:
+    if not _is_loopback_client(request):
+        raise HTTPException(status_code=403, detail="Localhost access required")
     # Never expose raw private memory rows, control tokens, exception details, or suspended_preview over HTTP
     snap = dict(session.state_snapshot())
     snap["suspended_preview"] = None

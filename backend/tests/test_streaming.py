@@ -17,6 +17,69 @@ from app.providers import ModelAdapters, SAMPLE_RATE, wav_bytes_to_pcm24k
 from app.state import PresenceSession
 
 
+def _delta(text):
+    return {"choices": [{"delta": {"content": text}}]}
+
+
+def _chat_with_sse(monkeypatch, events):
+    requests = []
+
+    class Stream(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for event in events:
+                yield f"data: {json.dumps(event, ensure_ascii=False)}\n\n".encode()
+            yield b"data: [DONE]\n\n"
+
+    def upstream(request):
+        assert request.method == "POST" and request.url.path == "/v1/chat/completions"
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, stream=Stream())
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(upstream), **kw))
+    cfg = Settings(provider_mode="local", chat_base_url="http://127.0.0.1:0/v1",
+                   chat_api_key="", chat_model="fixture-model", tts_provider="synthetic")
+    return ModelAdapters(cfg), requests
+
+
+@pytest.mark.parametrize(("operation", "limit"), [("chat", 180), ("summary", 420)])
+def test_chat_and_summary_send_their_token_limits(monkeypatch, operation, limit):
+    adapter, requests = _chat_with_sse(monkeypatch, [_delta("收到了。")])
+    prompt = "这次测试的对话。"
+
+    async def run():
+        if operation == "summary":
+            return await adapter.summarize_private("上一段摘要。", prompt)
+        messages = [{"role": "user", "content": prompt}]
+        return "".join([part async for part in adapter.generate_reply(messages, "private")])
+
+    assert asyncio.run(run()) == "收到了。"
+    assert len(requests) == 1
+    payload = requests[0]
+    assert prompt in payload["messages"][-1]["content"]
+    assert payload["max_tokens"] == limit
+
+
+@pytest.mark.parametrize("event", [
+    pytest.param({"id": "fixture-chunk"}, id="no-choices"),
+    pytest.param({"choices": []}, id="empty-choices"),
+    pytest.param({"choices": [{"finish_reason": "stop"}]}, id="missing-delta"),
+    pytest.param({"choices": [{"delta": None}]}, id="null-delta"),
+    pytest.param({"choices": ["metadata"]}, id="non-dict-choice"),
+    pytest.param({"choices": [None]}, id="null-choice"),
+    pytest.param({"choices": [], "usage": {"total_tokens": 9}}, id="usage-before-more-content"),
+])
+def test_sse_continues_past_non_content_frames(monkeypatch, event):
+    events = [_delta("看到"), event, _delta("杯子了。"), {"usage": {"total_tokens": 12}, "choices": []}]
+    adapter, _ = _chat_with_sse(monkeypatch, events)
+
+    async def run():
+        messages = [{"role": "user", "content": "你看到了什么？"}]
+        return "".join([part async for part in adapter.generate_reply(messages, "private")])
+
+    assert asyncio.run(run()) == "看到杯子了。"
+
+
 @pytest.mark.parametrize("mode", ["cloud", "local"])
 def test_first_audio_precedes_last_sse_token(mode, tmp_path, monkeypatch):
     async def run():

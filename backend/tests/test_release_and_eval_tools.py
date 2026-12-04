@@ -1,13 +1,17 @@
 """Offline release and measurement regressions. All file fixtures live under tmp_path."""
 from array import array
+import asyncio
 import hashlib
 import importlib.util
 import io
 import json
 import math
+import os
 from pathlib import Path
 import random
+import subprocess
 import sys
+from unittest.mock import patch
 import wave
 import zipfile
 
@@ -50,6 +54,37 @@ frontend/dist/index.html unlisted.txt
 def put(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(data)
+
+
+@pytest.mark.parametrize("outcome,code,expected", [
+    ("", 0, (2, 0, 0, 0, True)), ("<skipped/>", 0, (1, 0, 0, 1, True)),
+    ("<failure/>", 1, (1, 1, 0, 0, False)), ("<error/>", 1, (1, 0, 1, 0, False)),
+])
+def test_full_benchmark_counts_junit_and_ignores_inherited_filters(monkeypatch, outcome, code, expected):
+    with patch.dict(os.environ):
+        from scripts import run_benchmarks as bench
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k just_one")
+
+    def fake_run(command, *, env, **kwargs):
+        assert "tests" in command and "no:cacheprovider" in command and "-B" in command
+        assert "PYTEST_ADDOPTS" not in env and env["PRESENCE_SKIP_DOTENV"] == env["PYTHONDONTWRITEBYTECODE"] == "1"
+        assert Path(env["DATA_DIR"]).is_absolute() and not Path(env["DATA_DIR"]).is_relative_to(ROOT)
+        path = Path(next(arg.split("=", 1)[1] for arg in command if arg.startswith("--junitxml=")))
+        path.write_text(f"<testsuites><testsuite><testcase name='a'/><testcase name='b'>{outcome}</testcase>"
+                        "</testsuite></testsuites>", encoding="utf-8")
+        return subprocess.CompletedProcess(command, code, stdout="fixture output", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    result = bench.run_full_suite()
+    assert tuple(result[key] for key in ("passed", "failed", "errors", "skipped", "ok")) == expected
+
+
+def test_long_context_benchmark_recalls_the_correct_budget_after_restart():
+    with patch.dict(os.environ):
+        from scripts import run_benchmarks as bench
+        result = asyncio.run(bench.run_long_context_60_turns_benchmark())
+    assert result["budget_new_recalled"] and result["budget_old_suppressed"]
+    assert result["budgets_separate"] and result["public_zero_leak"] and result["ok"]
 
 
 @needs_exporter

@@ -15,6 +15,7 @@ body {
   position: relative;
   display: grid;
   --header-height: 54px;
+  --badge-height: 26px;
   --dock-height: clamp(160px, 25dvh, 224px);
   grid-template: var(--header-height) minmax(120px, 1fr) var(--dock-height) / minmax(0, 1fr);
   overflow: auto;
@@ -55,6 +56,8 @@ body {
   text-overflow: ellipsis;
   pointer-events: none;
   font-size: 12px;
+  line-height: 16px;
+  height: var(--badge-height);
   color: #9fb0d0;
   background: rgba(15, 20, 32, 0.72);
   padding: 4px 10px;
@@ -169,6 +172,8 @@ button:hover,
 .memory-panel li button { flex: none; padding: 3px 8px; }
 .provider-health { margin-bottom: 12px; }
 .provider-health div { display: flex; justify-content: space-between; gap: 8px; padding-block: 3px; }
+.provider-health strong { flex-shrink: 0; }
+.provider-health span { text-align: right; overflow-wrap: anywhere; }
 .drawer-actions { display: flex; flex-wrap: wrap; gap: 5px; padding: 8px 0; margin-bottom: 6px; border: 0; }
 .drawer-actions legend { color: #bfcee4; }
 .drawer-actions button, .drawer-actions .file-btn { font-size: 12px; }
@@ -228,9 +233,9 @@ button:hover,
 .cam-pip {
   position: absolute;
   grid-area: 2 / 1 / 3 / 2;
-  top: 8px;
+  top: calc(16px + var(--badge-height));
   left: 16px;
-  width: 196px;
+  width: min(196px, calc(100% - 32px));
   border-radius: 10px;
   overflow: hidden;
   border: 1px solid rgba(255, 255, 255, 0.14);
@@ -243,7 +248,7 @@ button:hover,
   display: block;
 }
 
-.cam-pip video {
+.cam-pip video:not([hidden]) {
   width: 100%;
   display: block;
 }
@@ -266,6 +271,8 @@ button:disabled { opacity: 0.55; cursor: not-allowed; }
 .cam-error {
   color: #fca5a5;
 }
+.cam-pip .cam-error { display: grid; gap: 4px; overflow-wrap: anywhere; }
+.cam-error button { justify-self: start; padding: 2px 8px; font-size: 12px; }
 
 .subtitle-bar {
   position: absolute;

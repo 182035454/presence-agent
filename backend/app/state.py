@@ -988,7 +988,7 @@ class PresenceSession:
         obs = self._observations.get(obs_id)
         if obs is None:
             return False
-        if obs.expires_at and time.time() > obs.expires_at and not (obs.manual and obs.accepted):
+        if not obs.accepted and obs.expires_at and time.time() > obs.expires_at:
             self._observations.pop(obs_id, None)
             self.log_event("obs.expired_ttl", obs_id=obs_id)
             return False

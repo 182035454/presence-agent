@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from .facts import (
     RecallRules, budget_values, extract_private_fact_ops, fact_value, filter_recalled_claims,
-    recall_fragments, same_value, topic_query_slots,
+    opposite_preference_slot, recall_fragments, same_value, topic_query_slots,
 )
 from .legacy_facts import FACT_VERSION, PRIVATE, Origin, migrate_private_rows
 
@@ -425,7 +425,16 @@ class DomainMemoryStore:
         inactive = {r[0] for r in self._conn.execute("""
             SELECT slot_key FROM memories WHERE source_type=? AND status!='active'
             UNION SELECT slot_key FROM slot_events WHERE source_type=? AND action='revoke'
-        """, (PRIVATE, PRIVATE))} - active.keys() - {""}
+        """, (PRIVATE, PRIVATE))}
+        # Older writers recorded the affirmation without a revoke for the opposite
+        # polarity. Apply the same rule to old summary/history text after migration.
+        for row in self._conn.execute(
+            "SELECT DISTINCT slot_key FROM slot_events WHERE source_type=? AND action='add'", (PRIVATE,)
+        ):
+            opposite = opposite_preference_slot(row[0])
+            if opposite:
+                inactive.add(opposite)
+        inactive -= active.keys() | {""}
         withdrawn = set()
         for r in self._conn.execute("""
             SELECT m.source_type,m.content FROM memories m
