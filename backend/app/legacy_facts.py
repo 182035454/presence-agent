@@ -112,12 +112,27 @@ def migrate_private_rows(store: DomainMemoryStore, extractor) -> int:
         if sk and r["event_seq"] is None and r["status"] != "active":
             retired_without_order.add(sk)
 
+    owner_names: tuple[str, ...] = tuple(
+        sorted(
+            {
+                name
+                for r in all_rows.values()
+                if r["slot_key"] in ("pref:identity:name", "pref:identity:nickname")
+                and (name := fact_value(r["slot_key"], r["content"]))
+            },
+            key=len,
+            reverse=True,
+        )
+    )
     plans = {}
     for r in dirty:
         event = f"mig{FACT_VERSION}-{r['id']}-{r['event_id']}"
         ops, structured = ([], False)
         if r["slot_key"] in RAW_SLOTS and r["status"] in ("active", "superseded"):
-            ops, structured = extractor(r["content"], event, preserve_unmatched=True)
+            try:
+                ops, structured = extractor(r["content"], event, preserve_unmatched=True, owner_names=owner_names)
+            except TypeError:
+                ops, structured = extractor(r["content"], event, preserve_unmatched=True)
             # Older writers also projected a pure preference into the gift slot. Preserve
             # an already materialized same-event pair without replaying either as a new plan.
             if r["slot_key"] == "pref:gift" and len(ops) == 2 and ops[1][0] == "add":

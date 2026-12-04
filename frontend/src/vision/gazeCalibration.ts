@@ -11,6 +11,7 @@ const MIN_SPAN = 0.05;
 const TARGET_EDGE = 0.85;
 
 function clamp(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return 0;
   return Math.max(min, Math.min(max, value));
 }
 

@@ -28,6 +28,9 @@ ENTITY_ALIASES: dict[str, list[str]] = {
     "礼物": ["礼物", "生日", "惊喜", "送给"],
     "过敏": ["过敏", "忌口", "不能吃"],
     "忌口": ["忌口", "过敏", "不能吃"],
+    "猫": ["猫", "猫咪", "小猫", "猫猫杯"],
+    "狗": ["狗", "小狗", "狗狗"],
+    "虾": ["虾", "海鲜", "大虾"],
 }
 
 STOP_BIGRAMS = {
@@ -37,7 +40,8 @@ STOP_BIGRAMS = {
 }
 
 _CJK_RUN = re.compile(r"[\u4e00-\u9fff]+")
-_ALNUM_RUN = re.compile(r"[a-z0-9_]+")
+_ALNUM_RUN = re.compile(r"[a-z0-9_+#]+")
+_SINGLE_CJK_STOP = frozenset("的我你他她它是在有了不这那也就都和与及吗呢吧啊呀哦嗯么把被给对让为以到从很挺蛮太更最还再")
 MAX_QUERY_TERMS = 24
 VISUAL = "visual_observation"
 
@@ -71,7 +75,7 @@ def tokenize_text(text: str, *, expand_aliases: bool = False) -> list[str]:
 
     for run in _CJK_RUN.findall(lowered):
         if len(run) == 1:
-            if run in ENTITY_ALIASES:
+            if run in ENTITY_ALIASES or run not in _SINGLE_CJK_STOP:
                 tokens.append(run)
         elif len(run) == 2:
             if run not in STOP_BIGRAMS:

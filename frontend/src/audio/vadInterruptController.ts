@@ -87,9 +87,10 @@ export class VadInterruptController {
       : confidentMicVoice(rms, p, f.playing, f.noiseCalibrated)
     if (Number.isFinite(rms) && voiced) {
       this.voicedMs += ms
+      this.gapMs = 0
     } else if (f.noiseCalibrated && f.playing && this.voicedMs > 0 && this.gapMs + ms <= 80) {
-      // A brief stop consonant does not erase the syllable. Gaps never count as
-      // voice; 300 ms of positive evidence must fit inside at most 380 ms.
+      // A brief voiceless consonant gap (<= 80 ms consecutive) does not erase
+      // accumulated syllables during multi-word Chinese barge-in.
       this.gapMs += ms
     } else {
       this.voicedMs = this.gapMs = 0

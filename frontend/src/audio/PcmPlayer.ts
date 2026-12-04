@@ -35,6 +35,7 @@ export class PcmPlayer {
   private activeSources: ActiveSource[] = [];
   private nextStartTime = 0;
   private firstStartTime = Infinity;
+  private resampleState: { srcRate: number; dstRate: number; phase: number; prev: number; hasPrev: boolean } | null = null;
   private retiring = new Set<{ epoch: number; silence: () => void }>();
   private mouthRelease?: { frame: MouthFrame; at: number; epoch: number };
 
@@ -48,6 +49,7 @@ export class PcmPlayer {
   private completedSegments = new Set<number>();
   private startedSegments = new Set<string>();
   private pendingStartTimers = new Set<number>();
+  private scheduledStarts: Array<{ epoch: number; turnId: number; segmentId: number; startTime: number; fire: () => void }> = [];
   private deferredStarts: Array<() => void> = [];
   private onAck?: (payload: PlaybackAckPayload) => void;
   private onSegmentStart?: (epoch: number, turnId: number, segmentId: number, startTime: number) => void;
@@ -72,9 +74,56 @@ export class PcmPlayer {
       globalThis.clearTimeout(id);
     }
     this.pendingStartTimers.clear();
+    this.scheduledStarts = [];
     this.startedSegments.clear();
     this.phrases.clear();
     this.deferredStarts = [];
+  }
+
+  private flushDueStarts(nowTime: number): void {
+    if (!this.scheduledStarts.length) return;
+    const remaining: typeof this.scheduledStarts = [];
+    for (const item of this.scheduledStarts) {
+      if (item.epoch !== this.acceptedEpoch || item.turnId !== this.activeTurnId) continue;
+      if (item.startTime <= nowTime + 0.015) item.fire();
+      else remaining.push(item);
+    }
+    this.scheduledStarts = remaining;
+  }
+
+  private resampleContinuous(
+    input: Float32Array<ArrayBuffer>,
+    srcRate: number,
+    dstRate: number,
+    discontinuous: boolean
+  ): Float32Array<ArrayBuffer> {
+    if (srcRate === dstRate || !(dstRate > 0) || !input.length) return input;
+    if (discontinuous || !this.resampleState || this.resampleState.srcRate !== srcRate || this.resampleState.dstRate !== dstRate) {
+      this.resampleState = { srcRate, dstRate, phase: 0, prev: input[0], hasPrev: false };
+    }
+    const st = this.resampleState;
+    const step = srcRate / dstRate;
+    const maxOut = Math.ceil((input.length + 2) / step) + 2;
+    const out = new Float32Array(new ArrayBuffer(maxOut * 4));
+    let n = 0;
+    let pos = st.phase;
+    while (pos < input.length - 1e-9 && n < maxOut) {
+      if (pos < 0) {
+        const frac = pos + 1;
+        out[n++] = st.prev + (input[0] - st.prev) * frac;
+      } else {
+        const idx = Math.floor(pos);
+        const frac = pos - idx;
+        const a = input[idx];
+        const b = idx + 1 < input.length ? input[idx + 1] : a;
+        out[n++] = a + (b - a) * frac;
+      }
+      pos += step;
+    }
+    st.prev = input[input.length - 1];
+    st.hasPrev = true;
+    st.phase = pos - input.length;
+    return n === out.length ? out : out.subarray(0, n);
   }
 
   private ensureContext(): AudioContext {
@@ -205,19 +254,35 @@ export class PcmPlayer {
     }
 
     const rate = sampleRate > 0 ? sampleRate : SAMPLE_RATE;
-    const buffer = ctx.createBuffer(1, sampleCount, rate);
-    buffer.copyToChannel(floatData, 0);
+    const targetRate = ctx.sampleRate > 0 ? ctx.sampleRate : rate;
+    const hadGap = this.nextStartTime > 0 && ctx.currentTime + 0.015 > this.nextStartTime + 0.002;
+    const startSample = Math.ceil(Math.max(ctx.currentTime + 0.015, this.nextStartTime) * rate - 1e-7);
+    const startTime = startSample / rate;
+
+    // Continuous stateful resampling to hardware AudioContext sampleRate eliminates
+    // per-chunk Web Audio resampler resets and 44.1kHz/32kHz seam clicks.
+    const playbackRate = targetRate !== rate ? targetRate : rate;
+    const rendered = targetRate !== rate
+      ? this.resampleContinuous(floatData, rate, targetRate, hadGap || this.activeSources.length === 0)
+      : floatData;
+    if (hadGap && rendered.length > 0) {
+      // Smooth 2.5 ms micro fade-in after an underrun gap avoids hard zero-step pops.
+      const fadeSamples = Math.min(rendered.length, Math.max(8, Math.round(playbackRate * 0.0025)));
+      for (let i = 0; i < fadeSamples; i++) {
+        rendered[i] *= 0.5 - 0.5 * Math.cos(Math.PI * (i + 1) / fadeSamples);
+      }
+    }
+    const buffer = ctx.createBuffer(1, Math.max(1, rendered.length), playbackRate);
+    buffer.copyToChannel(rendered.length ? rendered : floatData.subarray(0, 1), 0);
 
     const source = ctx.createBufferSource();
     source.buffer = buffer;
     source.connect(gain);
 
-    const startSample = Math.ceil(Math.max(ctx.currentTime + 0.015, this.nextStartTime) * rate - 1e-7);
-    const startTime = startSample / rate;
     this.firstStartTime = Math.min(this.firstStartTime, startTime);
     const text = this.phrases.get(segmentId);
     this.phrases.delete(segmentId);
-    if (rate === 24000 || rate === 32000) {
+    if (rate >= 8000 && rate <= 96000) {
       this.lips.push({ epoch, turnId, sampleRate: rate, startSample, pcm,
         phrase: text ? { text, durationSec: Math.max(0.2, Array.from(text).length / 5) } : undefined });
     }
@@ -228,16 +293,19 @@ export class PcmPlayer {
     const segKey = `${epoch}:${turnId}:${segmentId}`;
     if (!this.startedSegments.has(segKey)) {
       this.startedSegments.add(segKey);
+      let emitted = false;
       const emitStart = () => {
-        if (epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) return;
+        if (emitted || epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) return;
+        emitted = true;
         this.onSegmentStart?.(epoch, turnId, segmentId, startTime);
       };
       const scheduleStart = () => {
-        if (epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) return;
+        if (emitted || epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) return;
         const delayMs = Math.max(0, Math.round((startTime - ctx.currentTime) * 1000));
         if (delayMs <= 20) {
           emitStart();
         } else {
+          this.scheduledStarts.push({ epoch, turnId, segmentId, startTime, fire: emitStart });
           const timerId = globalThis.setTimeout(() => {
             this.pendingStartTimers.delete(timerId as unknown as number);
             emitStart();
@@ -279,6 +347,8 @@ export class PcmPlayer {
 
     const acknowledge = () => {
       if (epoch !== this.acceptedEpoch || turnId !== this.activeTurnId) return;
+      // Ensure short-phrase onSegmentStart always fires before its ended ack removes the segment.
+      this.flushDueStarts(endTime);
       const key = `${epoch}:${turnId}:${segmentId}`;
       if (this.ackedSegments.has(key)) return;
       this.ackedSegments.add(key);
@@ -353,6 +423,7 @@ export class PcmPlayer {
     this.activeTurnId = 0;
     this.nextStartTime = 0;
     this.firstStartTime = Infinity;
+    this.resampleState = null;
     this.clearEchoReference();
     this.lastFullSegmentId = 0;
     this.completedSegments.clear();
@@ -396,6 +467,7 @@ export class PcmPlayer {
     this.turnGain = null;
     this.activeSources = [];
     this.nextStartTime = 0;
+    this.resampleState = null;
 
     if (this.ctx && dyingGain) {
       const now = this.ctx.currentTime;
@@ -483,6 +555,7 @@ export class PcmPlayer {
 
   getMouthFrame(): MouthFrame {
     const rate = this.ctx?.sampleRate || SAMPLE_RATE;
+    if (this.ctx?.state === "running") this.flushDueStarts(this.ctx.currentTime);
     const sample = this.ctx?.state === "running" ? Math.round(this.audibleTime * rate) : -1;
     return this.lips.sampleAt(sample, rate);
   }

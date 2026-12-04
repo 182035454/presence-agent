@@ -8,7 +8,7 @@ export type MouthFrame = Record<Vowel | 'closed' | 'energy', number> & {
   activeTurnId: number | null; activeEpoch: number | null;
 };
 export interface PcmChunk {
-  epoch: number; turnId: number; sampleRate: 24000 | 32000;
+  epoch: number; turnId: number; sampleRate: number;
   startSample: number; pcm: Int16Array; final?: boolean;
   /** Optional phrase starting at this packet, duration from TTS if available.
    * Text spacing is approximate; acoustic evidence takes precedence. */
@@ -61,7 +61,7 @@ const plans=new Map<number,{window:Float64Array; coeff:number[]}>();
 function plan(rate:number) {
   let p=plans.get(rate);
   if(!p) {
-    const n=rate/50;
+    const n=Math.max(16,Math.round(rate/50));
     p={window:Float64Array.from({length:n},(_,i)=>.5-.5*Math.cos(2*Math.PI*(i+.5)/n)),
       coeff:hz.map(f=>2*Math.cos(2*Math.PI*f/rate))};
     plans.set(rate,p);
@@ -78,15 +78,18 @@ export class LipSyncEngine {
   private floorTurn=-1;
   private frames:Slot[]=[];
   private state=neutral(null,null);
-  private buf=new Int16Array(640);
-  private tapered=new Float64Array(640);
+  private buf=new Int16Array(1920);
+  private tapered=new Float64Array(1920);
   private count=0;
   private start=0;
   private rate=0;
   private nextSec=-Infinity;
+  private envPeak=0.12;
+  private noiseFloor=0.003;
   private phrase:{chars:string[];t:number;duration:number}|null=null;
   private clear() {
     this.frames=[]; this.count=0; this.rate=0; this.nextSec=-Infinity;
+    this.envPeak=0.12; this.noiseFloor=0.003;
     this.phrase=null; this.state=neutral(this.epoch,this.turn);
   }
   beginTurn(epoch:number,turnId:number):boolean {
@@ -110,7 +113,7 @@ export class LipSyncEngine {
 
   push(c:PcmChunk):boolean {
     if(c.epoch!==this.epoch || c.turnId!==this.turn || !c.pcm.length ||
-      !(c.sampleRate===24000 || c.sampleRate===32000) || !validId(c.startSample)) return false;
+      !(Number.isFinite(c.sampleRate) && c.sampleRate>=8000 && c.sampleRate<=96000) || !validId(c.startSample)) return false;
     const t=c.startSample/c.sampleRate, eps=.51/c.sampleRate;
     if(t<this.nextSec-eps) return false;
     const gap=t>this.nextSec+eps;
@@ -126,7 +129,11 @@ export class LipSyncEngine {
       this.phrase=chars.length && Number.isFinite(c.phrase.durationSec) && c.phrase.durationSec>0 ?
         {chars,t,duration:c.phrase.durationSec}:null;
     }
-    const size=this.rate/50;
+    const size=Math.max(16,Math.round(this.rate/50));
+    if(size>this.buf.length) {
+      this.buf=new Int16Array(size);
+      this.tapered=new Float64Array(size);
+    }
     for(let i=0;i<c.pcm.length;) {
       if(!this.count) this.start=c.startSample+i;
       const take=Math.min(size-this.count,c.pcm.length-i);
@@ -156,7 +163,14 @@ export class LipSyncEngine {
       this.tapered[i]=x*window[Math.floor(i*window.length/n)]; power+=x*x;
     }
     const rms=Math.sqrt(power/n);
-    if(rms>.003) {
+    if(rms<=0.008) {
+      this.noiseFloor=Math.max(0.003,Math.min(0.0075,this.noiseFloor+(rms-this.noiseFloor)*0.12));
+    }
+    const gate=this.noiseFloor;
+    if(rms>gate) {
+      if(rms>this.envPeak) this.envPeak+=(rms-this.envPeak)*0.25;
+      else this.envPeak=Math.max(0.075,this.envPeak+(rms-this.envPeak)*0.015);
+      const normRms=rms*(0.12/Math.max(0.075,this.envPeak));
       const bands=coeff.map(co=>{
         let a=0,b=0;
         for(let j=0;j<n;j++){const v=this.tapered[j]+co*a-b;b=a;a=v;}
@@ -168,10 +182,10 @@ export class LipSyncEngine {
       const ix=ph?((t+dt*.5-ph.t)/ph.duration)*ph.chars.length:-1;
       const ch=ph?.chars[Math.floor(ix)]??'';
       const onset=ix-Math.floor(ix)<.45 && labial.test(ch);
-      // A weak, bass-dominated murmur is a useful closure cue; raw text is
-      // only a prior. A silent pause always reaches neutral, including closed.
-      const closed=unit((bass-(onset?.32:.46))/.36)*unit((.13-rms)/.06);
-      const strength=unit((rms-.003)*6.8);
+      // Use normalized loudness so high-loudness real TTS keeps b/p/m closures
+      // and quiet speech still opens naturally, while breath noise stays closed.
+      const closed=unit((bass-(onset?.32:.46))/.36)*unit((.13-normRms)/.06);
+      const strength=unit((normRms-gate)*6.8);
       const scores=templates.map(row=>row.reduce((s,w,i)=>s+w*bands[i],0)/total);
       const best=Math.max(...scores);
       const vote=scores.map(s=>Math.exp(24*(s-best)));

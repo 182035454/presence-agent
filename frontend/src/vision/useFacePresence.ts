@@ -185,7 +185,7 @@ export function useFacePresence(options: Options) {
           if (jpeg) current.current.onManualFrame?.(jpeg);
         }
       }
-      if (result && face && modeRef.current === "private" && result.epoch === epochRef.current && now - result.time < 600) {
+      if (result && face && modeRef.current === "private" && result.epoch === epochRef.current && now - result.time < 1200) {
         checkObject(result.hits, face, now);
       }
       result = undefined;
@@ -194,11 +194,12 @@ export function useFacePresence(options: Options) {
         busy = true;
         lastObject = now;
         const epoch = epochRef.current;
+        const faceSnapshot = { ...face };
         createImageBitmap(video).then(bitmap => {
           if (stopped || !worker || modeRef.current !== "private" || epochRef.current !== epoch || !face) {
             bitmap.close(); busy = false; return;
           }
-          worker.postMessage({ bitmap, time: now, epoch }, [bitmap]);
+          worker.postMessage({ bitmap, time: now, epoch, face: faceSnapshot }, [bitmap]);
         }).catch(() => { if (!stopped) objectError(); });
       }
       setState(prev => ({

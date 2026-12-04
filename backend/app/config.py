@@ -45,6 +45,26 @@ def _resolve_data_dir() -> Path:
     return p.resolve() if p.is_absolute() else (ROOT_DIR / p).resolve()
 
 
+def _env_float(key: str, default: float) -> float:
+    raw = os.getenv(key, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _env_int(key: str, default: int) -> int:
+    raw = os.getenv(key, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
 _PROVIDER_MODE = os.getenv("PROVIDER_MODE", "replay").lower()
 
 
@@ -66,12 +86,12 @@ class Settings:
     dashscope_api_key: str = os.getenv("DASHSCOPE_API_KEY", "")
     tts_model: str = os.getenv("TTS_MODEL", "cosyvoice-v3-flash")
     tts_voice: str = os.getenv("TTS_VOICE", "auto")
-    tts_speed: float = float(os.getenv("TTS_SPEED", "1.0"))
+    tts_speed: float = _env_float("TTS_SPEED", 1.0)
 
     stt_base_url: str = field(default_factory=lambda: os.getenv("STT_BASE_URL", "").strip())
     stt_api_key: str = field(default_factory=lambda: os.getenv("STT_API_KEY", "").strip(), repr=False)
 
-    max_input_tokens: int = int(os.getenv("MAX_INPUT_TOKENS", "2400"))
+    max_input_tokens: int = _env_int("MAX_INPUT_TOKENS", 2400)
     admin_reset_token: str = os.getenv("PRESENCE_ADMIN_RESET_TOKEN", "").strip()
     cors_origins: tuple[str, ...] = field(default_factory=_parse_cors_origins)
     data_dir: Path = field(default_factory=_resolve_data_dir)

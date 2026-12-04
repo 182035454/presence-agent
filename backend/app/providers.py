@@ -409,7 +409,7 @@ class ModelAdapters:
                         data = line[5:].strip()
                         if data == "[DONE]":
                             break
-                        if not data:
+                        if not data or data.lower() in ("ping", "keepalive", "keep-alive"):
                             continue
                         frame = json.loads(data)
                         choices = frame.get("choices") if isinstance(frame, dict) else None
@@ -496,7 +496,12 @@ class ModelAdapters:
         async with httpx.AsyncClient(timeout=30.0, trust_env=not is_loopback_url(url)) as client:
             resp = await client.post(url, headers=headers, json=payload)
             resp.raise_for_status()
-            detail = resp.json()["choices"][0]["message"]["content"].strip()
+            body = resp.json()
+            choices = body.get("choices") if isinstance(body, dict) else None
+            first = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+            message = first.get("message") if isinstance(first.get("message"), dict) else {}
+            raw_content = message.get("content")
+            detail = raw_content.strip() if isinstance(raw_content, str) else ""
             if not detail or UNCERTAIN_VISION.search(detail):
                 return VisionResult(
                     summary="不确定",

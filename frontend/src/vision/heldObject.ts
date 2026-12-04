@@ -15,6 +15,10 @@ export function nearFace(object: Box, face: Box) {
 }
 
 export function gazePoint(box: Box, width: number, height: number, mirrored: boolean) {
+  if (!(Number.isFinite(width) && width > 0 && Number.isFinite(height) && height > 0)
+      || ![box.originX, box.originY, box.width, box.height].every(Number.isFinite)) {
+    return { x: 0, y: 0 };
+  }
   const x = 2 * (box.originX + box.width / 2) / width - 1;
   return { x: mirrored ? -x : x, y: 1 - 2 * (box.originY + box.height / 2) / height };
 }
@@ -51,6 +55,8 @@ export class HeldObject {
 }
 
 export function cropJpeg(video: HTMLVideoElement, box: Box): string | undefined {
+  if (!(video.videoWidth > 0 && video.videoHeight > 0)
+      || ![box.originX, box.originY, box.width, box.height].every(Number.isFinite)) return;
   const left = Math.max(0, box.originX), top = Math.max(0, box.originY);
   const width = Math.min(video.videoWidth, box.originX + box.width) - left;
   const height = Math.min(video.videoHeight, box.originY + box.height) - top;

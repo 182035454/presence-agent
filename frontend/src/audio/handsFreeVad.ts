@@ -32,8 +32,8 @@ export class VoiceDetector {
   private noise = .0012;
   private continuation = 0;
   private strongFrames = 0;
-  private readonly levels = new Float32Array(9);
-  private readonly fractions = new Float32Array(9);
+  private readonly levels = new Float32Array(12);
+  private readonly fractions = new Float32Array(12);
   private levelIndex = 0;
   private levelsSeen = 0;
   private previousLevel = 0;
@@ -81,9 +81,9 @@ export class VoiceDetector {
     const steady = this.stationary(level, fraction);
     let periodicity = 0;
     if (rms >= .0025 && (fraction > .09 || this.continuation > 0) && zcr > .002 && zcr < .48 && residual > .000008) {
-      // Search the pitch range on the speech band. Broadband noise can have
-      // the same RMS/band energy as a vowel, but lacks repeated pitch periods.
-      for (let lag = 36; lag <= 210; lag += 3) {
+      // Search the pitch range on the speech band. Use step=1 for high-pitched
+      // female F0 (200-444 Hz, lag 36..80) to avoid harmonic phase loss, and step=3 below.
+      for (let lag = 36; lag <= 210; lag += lag < 80 ? 1 : 3) {
         let dot = 0, a = 0, b = 0;
         for (let i = lag; i < FRAME_SAMPLES; i += 3) {
           const u = this.band[i], v = this.band[i - lag];

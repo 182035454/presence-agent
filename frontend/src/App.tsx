@@ -299,7 +299,7 @@ export default function App() {
     firstSpeech.start(epoch, invalidatedFloor);
     performanceTrack.waitForSpeech();
     const mode = modeRef.current;
-    setMessages((prev) => [...prev, { id: crypto.randomUUID(), role: "user", text, mode }]);
+    setMessages((prev) => [...prev.slice(-199), { id: crypto.randomUUID(), role: "user", text, mode }]);
     return true;
   }, [send, clearPlaybackUi, interrupt, performanceTrack, firstSpeech, finishObservation]);
 
@@ -510,7 +510,7 @@ export default function App() {
       }, 600); // 600 ms readable, then 170 ms to fade out.
     };
     const showText = (key: string, text: string, mode: Mode) => {
-      setMessages(prev => prev.some(m => m.id === key) ? prev : [...prev, { id: key, role: "assistant", text, mode }]);
+      setMessages(prev => prev.some(m => m.id === key) ? prev : [...prev.slice(-199), { id: key, role: "assistant", text, mode }]);
     };
     const player = new PcmPlayer(
       (ack) => {
@@ -570,7 +570,14 @@ export default function App() {
     };
     ws.onmessage = (ev) => {
       if (wsRef.current !== ws) return;
-      const msg = JSON.parse(ev.data);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let msg: any;
+      try {
+        msg = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== "object") return;
       if (msg.type === "control.granted") {
         if (typeof msg.control_token === "string") {
           if (msg.control_token !== controlToken.current) handsFree.stop();
@@ -581,6 +588,7 @@ export default function App() {
         return;
       }
       if (msg.type === "mode.state") {
+        const prevEpoch = epochRef.current;
         if (firstSnapshot) {
           firstSnapshot = false;
           reconnectDelay.current = 1000;
@@ -617,7 +625,7 @@ export default function App() {
           return;
         }
         interactionTick.current++;
-        const modeChanged = modeRef.current !== msg.mode || epochRef.current !== msg.mode_epoch;
+        const modeChanged = modeRef.current !== msg.mode || prevEpoch !== msg.mode_epoch;
         if (modeChanged || nextIsCtrl !== prevIsCtrl) {
           handsFree.stop();
           publicSttToken.current = "";
@@ -889,8 +897,8 @@ export default function App() {
   };
 
   const captureCalibrationPoint = () => {
-    if (!faceState.cameraOn || faceState.faceCount !== 1) {
-      setCalError("请先打开摄像头，并确保画面中只有你 1 张脸。");
+    if (!faceState.cameraOn || faceState.faceCount !== 1 || !faceState.primaryLocked || faceState.primaryLost || faceState.cameraStale) {
+      setCalError("请先打开摄像头，等待主脸稳定锁定后再记录。");
       return;
     }
     setCalError("");
@@ -1081,7 +1089,7 @@ export default function App() {
             <button
               type="button"
               className="primary-btn"
-              disabled={!faceState.cameraOn || faceState.faceCount !== 1}
+              disabled={!faceState.cameraOn || faceState.faceCount !== 1 || !faceState.primaryLocked || faceState.primaryLost || faceState.cameraStale}
               onClick={captureCalibrationPoint}
             >
               记录此点

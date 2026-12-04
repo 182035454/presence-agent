@@ -428,6 +428,13 @@ class PresenceSession:
         next_id = self.turn_id + 1
         forget_reply = None
         if self.mode == "private":
+            if (self.suspended_private is not None
+                    and self.suspended_private.mode_epoch < self.mode_epoch
+                    and any(m.role == "user" and m.turn_id > 0 for m in self.private_history[-2:])):
+                # If a prior resumed turn already ran (e.g., TTS failed before spoken ACK),
+                # consume the old suspended prompt so it does not repeat forever.
+                if getattr(self, "_suspended_prompted_epoch", None) == self.mode_epoch:
+                    self.consume_suspended_private()
             owner_names = self.private_memory.budget_owner_names()
             forget, remainder = split_private_forget_ops(text, owner_names)
             had_existing_for_forget = False
@@ -443,6 +450,8 @@ class PresenceSession:
                     ops = forget
                     text = "用户请求管理已保存的记忆。"
             db_id = self.private_memory.apply_fact_ops(ops, event_id, user_turn=(next_id, text))
+            if any(op[0] == "supersede" or (op[0] == "add" and len(op) > 3 and op[3]) for op in ops):
+                self.cancel_private_compaction()
             if forget is not None:
                 if self.private_memory.has_private_revoke(event_id):
                     self.cancel_private_compaction()
@@ -613,7 +622,13 @@ class PresenceSession:
                 active_obs_summary = obs.summary
                 break
 
-        if self.suspended_private is None:
+        should_refresh_suspended = (
+            self.suspended_private is None
+            or (pending_user and pending_user != self.suspended_private.pending_user_text)
+            or (last_spoken and last_spoken != self.suspended_private.last_spoken_text)
+            or bool(active_obs_summary)
+        )
+        if should_refresh_suspended:
             self.suspended_private = SuspendedPrivateContext(
                 mode_epoch=self.mode_epoch,
                 last_spoken_text=last_spoken,
@@ -906,6 +921,7 @@ class PresenceSession:
 
         resume_note = ""
         if self.suspended_private is not None:
+            self._suspended_prompted_epoch = self.mode_epoch
             ctx = self.suspended_private
             resume_note = (
                 f"刚才旁人短暂来过现已离开。你上次完整说完的话是：「{ctx.last_spoken_text or '（刚准备开口）'}」；"
@@ -1167,9 +1183,6 @@ class PresenceSession:
                         prev_clipped = _clip_previous_summary(running_summary)
                         part_prefix = f"{'用户' if first.role == 'user' else '角色'}（片段{part_idx}）："
                         chunk = _take_lossless_chunk(first.text, pos, prev_clipped, part_prefix)
-                        if not chunk and prev_clipped:
-                            prev_clipped = ""
-                            chunk = _take_lossless_chunk(first.text, pos, "", part_prefix)
                         if not chunk:
                             self.log_event(
                                 "context.summary_budget_too_small",
@@ -1247,6 +1260,12 @@ class PresenceSession:
                     return
 
         task = asyncio.create_task(compact_backlog())
+
+        def _on_summary_done(t: asyncio.Task[None], dom: str = domain) -> None:
+            if not t.cancelled() and (err := t.exception()) is not None:
+                self.log_event("context.summary_failed", domain=dom, error=type(err).__name__)
+
+        task.add_done_callback(_on_summary_done)
         if domain == "private":
             self.private_summary_task = task
         else:

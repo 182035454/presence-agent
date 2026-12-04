@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 import hmac
 import json
 import logging
@@ -23,7 +23,19 @@ from .memory import DomainMemoryStore
 from .providers import ModelAdapters, SAMPLE_RATE, turn_timing
 from .state import OBSERVATION_TTL_SECONDS, PresenceSession, sanitize_event_record
 
-app = FastAPI(title="Presence Agent Backend")
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    try:
+        yield
+    finally:
+        _cancel_all_inflight_tasks()
+        session.cancel_private_compaction()
+        if session.public_summary_task is not None:
+            session.public_summary_task.cancel()
+            session.public_summary_task = None
+
+
+app = FastAPI(title="Presence Agent Backend", lifespan=_lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(settings.cors_origins),
@@ -48,6 +60,7 @@ _public_stt_grants: dict[str, tuple[int, bool, str]] = {}
 _active_reply_tasks: set[asyncio.Task[None]] = set()
 _reply_speakers: dict[asyncio.Task, asyncio.Task] = {}
 _active_vision_tasks: dict[str, asyncio.Task[None]] = {}
+_active_public_reply: tuple[str, int, int] | None = None
 _MAX_USER_TEXT_CHARS = 8000
 _MAX_OBS_ID_CHARS = 64
 _MAX_CROP_B64_CHARS = 4 * 1024 * 1024
@@ -128,14 +141,16 @@ def _mode_state_message(
         msg["control_token"] = control_token
     if connection_id is not None:
         client = _connected_clients.get(connection_id)
-        if snap.get("mode") == "public" and client is not None and _is_loopback_client(client):
-            scope = (session.mode_epoch, session.is_controller(connection_id))
+        snap_epoch = snap.get("mode_epoch")
+        if (snap.get("mode") == "public" and isinstance(snap_epoch, int)
+                and snap_epoch == session.mode_epoch and client is not None and _is_loopback_client(client)):
+            scope = (snap_epoch, session.is_controller(connection_id))
             grant = _public_stt_grants.get(connection_id)
             if grant is None or grant[:2] != scope:
                 grant = (*scope, connection_id + "." + secrets.token_urlsafe(32))
                 _public_stt_grants[connection_id] = grant
             msg["public_stt_token"] = grant[2]
-        else:
+        elif snap.get("mode") != "public":
             _public_stt_grants.pop(connection_id, None)
     return msg
 
@@ -161,11 +176,16 @@ def _is_controller_conn(conn_id: str) -> bool:
 
 async def _broadcast_mode_state(snap: dict[str, object], fallback_ws: WebSocket | None = None) -> None:
     sent_to_fallback = False
+    snap_epoch = snap.get("mode_epoch")
     for cid, client in list(_connected_clients.items()):
+        if isinstance(snap_epoch, int) and session.mode_epoch != snap_epoch:
+            return
         if client is fallback_ws:
             sent_to_fallback = True
         await _ws_send_json(client, _mode_state_message(snap, is_controller=session.is_controller(cid), connection_id=cid))
     if fallback_ws is not None and not sent_to_fallback:
+        if isinstance(snap_epoch, int) and session.mode_epoch != snap_epoch:
+            return
         await _ws_send_json(fallback_ws, _mode_state_message(snap))
 
 
@@ -367,7 +387,10 @@ async def _prefetch_phrases(sentences, current, voice_for_phrase, prime_audio):
                 pending.cancel()
                 await asyncio.gather(pending, return_exceptions=True)
             for audio in opened:
-                await audio.aclose()
+                try:
+                    await audio.aclose()
+                except Exception:
+                    pass
 
 
 def _provider_error(exc: Exception, source: str) -> dict[str, str]:
@@ -779,14 +802,17 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 await ws.send_json({"type": "turn.interrupted", "turn_id": interrupted, "mode_epoch": epoch})
 
             elif msg_type == "playback.ack":
+                ack_turn = _safe_int(msg.get("turn_id"), 0)
                 if session.mode == "private" and not _is_controller_conn(conn_id):
+                    continue
+                if session.mode == "public" and not _is_controller_conn(conn_id) and public_reply != (epoch, ack_turn):
                     continue
                 status = msg.get("status")
                 if status not in ("spoken", "aborted_partial"):
                     continue
                 accepted = session.record_playback_ack(
                     epoch=epoch,
-                    turn_id=_safe_int(msg.get("turn_id"), 0),
+                    turn_id=ack_turn,
                     segment_id=_safe_int(msg.get("segment_id"), 0),
                     status=status,
                 )
@@ -794,6 +820,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     session.schedule_summary(adapters.summarize_private)
 
             elif msg_type == "user.message":
+                global _active_public_reply
                 if session.mode == "private" and not _is_controller_conn(conn_id):
                     session.log_event("control.denied", action="user.message", conn_id=conn_id)
                     await ws.send_json({"type": "control.denied", "action": "user.message", "mode_epoch": session.mode_epoch})
@@ -801,12 +828,22 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 text = _safe_str(msg.get("text"), max_len=_MAX_USER_TEXT_CHARS)
                 if not text:
                     continue
+                prev_public = _active_public_reply if session.mode == "public" and _reply_busy() else None
                 turn_id = session.start_user_turn(text, epoch)
                 if turn_id is None:
                     continue
                 _cancel_reply_tasks()
-                for task in local_vision_tasks.values():
+                if prev_public and prev_public[0] != conn_id and prev_public[1] == epoch:
+                    displaced_ws = _connected_clients.get(prev_public[0])
+                    if displaced_ws is not None:
+                        await _ws_send_json(
+                            displaced_ws,
+                            {"type": "turn.interrupted", "turn_id": prev_public[2], "mode_epoch": epoch},
+                        )
+                for oid, task in list(local_vision_tasks.items()):
                     task.cancel()
+                    if _active_vision_tasks.get(oid) is task:
+                        _active_vision_tasks.pop(oid, None)
                 local_vision_tasks.clear()
                 speaking_obs = None
 
@@ -814,6 +851,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 turn_mode = session.mode
                 turn_epoch = session.mode_epoch
                 public_reply = (turn_epoch, turn_id) if turn_mode == "public" else None
+                _active_public_reply = (conn_id, turn_epoch, turn_id) if turn_mode == "public" else None
                 forget_reply = session.last_forget_reply
                 messages = [] if forget_reply else session.build_chat_messages(text)
                 session.schedule_summary(adapters.summarize_private)
@@ -843,12 +881,14 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                             http_status=http_status,
                             error=error,
                         )
-                        try:
-                            await ws.send_json(
-                                _mode_state_message(session.state_snapshot(), is_controller=_is_controller_conn(conn_id))
-                            )
-                        except Exception:
-                            pass
+                        await _ws_send_json(
+                            ws,
+                            _mode_state_message(
+                                session.state_snapshot(),
+                                is_controller=_is_controller_conn(conn_id),
+                                connection_id=conn_id,
+                            ),
+                        )
 
                 local_active_task = asyncio.create_task(
                     _stream_turn_reply(

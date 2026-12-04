@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { memo, useEffect, useRef, useState } from "react";
 import * as THREE from "three";
 import { loadAvatar, relaxArms, applySpeakingArms, framePortrait, portraitFov, type AvatarRig, type AvatarSource } from "./avatarRig";
 import { IdleBehavior } from "./idleBehavior";
@@ -21,27 +21,41 @@ interface VrmStageProps {
 // Keeping the outgoing line allows a real opacity transition. App remounts
 // this component on a privacy boundary, which also removes any outgoing DOM.
 function StageSubtitle({ text, waiting }: { text: string; waiting: boolean }) {
-  const [lines, setLines] = useState({ current: text, waiting, previous: "", previousWaiting: false });
-  if (text !== lines.current) {
-    const outgoing = lines.current || lines.previous;
-    setLines({ current: text, waiting, previous: outgoing === text ? "" : outgoing,
-      previousWaiting: lines.current ? lines.waiting : lines.previousWaiting });
-  }
+  const nextId = useRef(1);
+  const [lines, setLines] = useState(() => ({
+    current: text, currentId: 0, waiting, previous: "", previousId: -1, previousWaiting: false,
+  }));
+  useEffect(() => {
+    setLines((old) => {
+      if (text === old.current && waiting === old.waiting) return old;
+      if (text === old.current) return { ...old, waiting };
+      const outgoing = old.current || old.previous;
+      const outgoingId = old.current ? old.currentId : old.previousId;
+      return {
+        current: text,
+        currentId: nextId.current++,
+        waiting,
+        previous: outgoing === text ? "" : outgoing,
+        previousId: outgoing === text ? -1 : outgoingId,
+        previousWaiting: old.current ? old.waiting : old.previousWaiting,
+      };
+    });
+  }, [text, waiting]);
   useEffect(() => {
     if (!lines.previous) return;
-    const timer = window.setTimeout(() => setLines(old => ({ ...old, previous: "" })), 170);
+    const timer = window.setTimeout(() => setLines(old => ({ ...old, previous: "", previousId: -1 })), 170);
     return () => window.clearTimeout(timer);
-  }, [lines.current, lines.previous]);
+  }, [lines.currentId, lines.previousId, lines.previous]);
 
-  const line = (value: string, isWaiting: boolean, leaving: boolean) => value && (
-    <div key={value} className="subtitle-bar" data-waiting={isWaiting} data-leaving={leaving}
+  const line = (key: number, value: string, isWaiting: boolean, leaving: boolean) => value && (
+    <div key={key} className="subtitle-bar" data-waiting={isWaiting} data-leaving={leaving}
       role={leaving ? undefined : "status"} aria-live={leaving ? undefined : "polite"}
       aria-hidden={leaving || undefined} aria-atomic="true">{value}</div>
   );
-  return <>{[line(text, waiting, false), line(lines.previous, lines.previousWaiting, true)]}</>;
+  return <>{[line(lines.currentId, lines.current, lines.waiting, false), line(lines.previousId, lines.previous, lines.previousWaiting, true)]}</>;
 }
 
-export const VrmStage: React.FC<VrmStageProps> = ({
+const VrmStageImpl: React.FC<VrmStageProps> = ({
   gazeRef,
   readInteraction,
   performanceTrack,
@@ -290,3 +304,5 @@ export const VrmStage: React.FC<VrmStageProps> = ({
     </div>
   );
 };
+
+export const VrmStage: React.FC<VrmStageProps> = typeof memo === "function" ? memo(VrmStageImpl) : VrmStageImpl;
