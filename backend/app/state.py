@@ -14,7 +14,7 @@ from typing import Literal
 from uuid import uuid4
 
 from .facts import (extract_private_fact_ops, extract_private_forget_ops, extract_public_fact_ops,
-                    is_question_text as is_question_text, topic_query_slots)
+                    is_question_text as is_question_text, split_private_forget_ops, topic_query_slots)
 from .memory import DomainMemoryStore
 
 Mode = Literal["private", "public"]
@@ -78,8 +78,10 @@ def sanitize_event_record(event: dict[str, object]) -> dict[str, object]:
         if k == "error":
             s = str(v).strip()
             clean[k] = s if _SAFE_ERROR_NAME_RE.match(s) else "Error"
-        elif isinstance(v, (int, float, bool)) or v is None:
+        elif isinstance(v, bool) or isinstance(v, int) or v is None:
             clean[k] = v
+        elif isinstance(v, float):
+            clean[k] = v if math.isfinite(v) else None
         else:
             s = str(v).replace("\r", " ").replace("\n", " ").strip()
             clean[k] = s[:48]
@@ -427,18 +429,30 @@ class PresenceSession:
         forget_reply = None
         if self.mode == "private":
             owner_names = self.private_memory.budget_owner_names()
-            forget = extract_private_forget_ops(text, owner_names)
+            forget, remainder = split_private_forget_ops(text, owner_names)
+            had_existing_for_forget = False
             if forget is None:
                 ops, _ = extract_private_fact_ops(text, event_id, owner_names=owner_names)
             else:
-                ops = forget
-                text = "用户请求管理已保存的记忆。"
+                had_existing_for_forget = self.private_memory.forget_targets_exist(forget)
+                if remainder:
+                    extra_ops, _ = extract_private_fact_ops(remainder, event_id, owner_names=owner_names)
+                    ops = [*forget, *extra_ops]
+                    text = remainder
+                else:
+                    ops = forget
+                    text = "用户请求管理已保存的记忆。"
             db_id = self.private_memory.apply_fact_ops(ops, event_id, user_turn=(next_id, text))
             if forget is not None:
                 if self.private_memory.has_private_revoke(event_id):
                     self.cancel_private_compaction()
-                    forget_reply = "好，我已经忘掉这条记忆了。"
-                else:
+                    if not remainder:
+                        forget_reply = (
+                            "好，我已经忘掉这条记忆了。"
+                            if had_existing_for_forget
+                            else "没找到能确定匹配的记忆，你可以在记忆管理里查看。"
+                        )
+                elif not remainder:
                     forget_reply = "没找到能确定匹配的记忆，你可以在记忆管理里查看。"
             history = self.private_history
         else:
@@ -620,6 +634,9 @@ class PresenceSession:
         self.public_memory.clear_turns()
         self.last_public_request_payload = None
         self._pending_segments = []
+        if (isinstance(local_cut_ms, bool) or not isinstance(local_cut_ms, (int, float))
+                or not math.isfinite(local_cut_ms) or local_cut_ms < 0 or local_cut_ms > 600_000):
+            local_cut_ms = None
         self.last_cut_ms = local_cut_ms
         self._persist_mode_meta()
         self.log_event(
@@ -871,6 +888,14 @@ class PresenceSession:
             record["error"] = error
         self.last_public_request_payload = record
 
+    def has_valid_controller_token(self, raw_token: str) -> bool:
+        if not raw_token:
+            return False
+        stored_hash = self.private_memory.get_meta("controller_token_hash")
+        if not stored_hash:
+            return False
+        return hmac.compare_digest(_hash_control_token(raw_token), stored_hash)
+
     def _build_private_messages(self, user_text: str) -> list[dict[str, str]]:
         excluded = {self._last_user_event_id} if self._last_user_event_id else None
         priv_facts = self.private_memory.search(user_text, limit=5, exclude_event_ids=excluded)
@@ -913,7 +938,7 @@ class PresenceSession:
         priv_facts = self.private_memory.search(f"{label} {summary}", limit=5)
         if recent:
             remembered = {f.id for f in priv_facts}
-            contextual = self.private_memory.search(" ".join(reversed(recent)), limit=3)
+            contextual = self.private_memory.search(" ".join(reversed(recent)), limit=3, restrict_to_topic_slots=False)
             priv_facts.extend(f for f in contextual if f.id not in remembered)
         summary_text, _ = self.private_memory.latest_summary()
         obs_prompt = (

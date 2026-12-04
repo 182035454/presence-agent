@@ -40,6 +40,28 @@ class FaceBindings {
     protectFaceVertices(mesh, reserved, indices, shared);
   }
 
+  boundIndices(mesh: Mesh): number[] {
+    return Array.from(this.targets.values())
+      .filter(target => target.mesh === mesh)
+      .map(target => target.index);
+  }
+
+  remapMesh(mesh: Mesh, indexMap: ReadonlyMap<number, number>): void {
+    const influences = mesh.morphTargetInfluences;
+    if (!influences) return;
+    const remapped = new Map<string, Target>();
+    for (const [key, target] of this.targets) {
+      if (target.mesh !== mesh) {
+        remapped.set(key, target);
+        continue;
+      }
+      const nextIndex = indexMap.get(target.index);
+      if (nextIndex === undefined) continue;
+      remapped.set(keyOf(mesh, nextIndex), { ...target, influences, index: nextIndex });
+    }
+    this.targets = remapped;
+  }
+
   clear() {
     for (const { influences, index } of this.targets.values()) influences[index] = 0;
   }
@@ -118,6 +140,37 @@ function isolateCheekMorph(mesh: Mesh, morphIndex: number | undefined) {
   if (changed) geom.morphAttributes = morphs;
 }
 
+// A composite brow preset can lower the brows beneath a fringe. Reuse its
+// travel only on the independent brow vertices. Keep the inner/outer angle
+// readable without applying the composite's eyelid or mouth deformation.
+function calibrateBrow(mesh: Mesh, names: ReadonlyMap<string, number>, name: string, index: number, sad: boolean) {
+  const geom = mesh.geometry, shapes = geom.morphAttributes.position, base = geom.attributes.position;
+  const alt = names.get(name + "a") ?? names.get(name + "b") ?? names.get(name + "2");
+  if (geom.morphTargetsRelative || alt === undefined || alt === index || !shapes?.[alt] || !shapes[index]) return;
+  const brow = shapes[index], composite = shapes[alt], points: number[] = [];
+  let left = Infinity, right = -Infinity, low = Infinity, high = -Infinity;
+  for (let i = 0; i < brow.count; i++) {
+    if (brow.getY(i) === base.getY(i) && brow.getX(i) === base.getX(i) && brow.getZ(i) === base.getZ(i)) continue;
+    const x = base.getX(i), y = base.getY(i);
+    left = Math.min(left, x); right = Math.max(right, x); low = Math.min(low, y); high = Math.max(high, y);
+    points.push(i);
+  }
+  const mid = (left + right) / 2, half = (right - left) / 2;
+  if (points.length < 8 || !(half > 0) || high - low > .62 * half) return;
+  let inner = half;
+  for (const i of points) inner = Math.min(inner, Math.abs(base.getX(i) - mid));
+  if (inner < half * .09 || inner > half * .8) return; // Not two separate brow arches.
+  const width = half - inner, target = brow.clone();
+  for (const i of points) {
+    const medial = 1 - (Math.abs(base.getX(i) - mid) - inner) / width;
+    const travel = Math.max(-width * .28, Math.min(width * .28, composite.getY(i) - brow.getY(i)));
+    const tilt = (2 * medial - 1) * width * (sad ? .24 : -.065);
+    target.setY(i, brow.getY(i) + (sad ? .48 : .25) * travel + tilt);
+  }
+  const calibrated = shapes.slice(); calibrated[index] = target;
+  geom.morphAttributes.position = calibrated;
+}
+
 export function bindPmxFace(mesh: Mesh, names: ReadonlyMap<string, number>, protectedIndices: (number | undefined)[]) {
   const protectedMorphs = new Set(protectedIndices.filter((i): i is number => i !== undefined));
   const reserved = new Set(Array.from(protectedMorphs, i => keyOf(mesh, i)));
@@ -129,6 +182,7 @@ export function bindPmxFace(mesh: Mesh, names: ReadonlyMap<string, number>, prot
       const idx = names.get(name);
       if (face.bind(mesh, idx, channel, gain[channel] ?? 1)) {
         if (channel === "blush") isolateCheekMorph(mesh, idx);
+        if ((channel === "sad" || channel === "angry") && idx !== undefined) calibrateBrow(mesh, names, name, idx, channel === "sad");
         break;
       }
     }

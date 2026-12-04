@@ -12,7 +12,7 @@ interface VrmStageProps {
   gazeRef: React.MutableRefObject<GazeTarget>;
   readInteraction: () => { tick: number; active: boolean; mouth: number | MouthFrame; renderMouth?: MouthFrame; mode?: "private" | "public" };
   performanceTrack: TurnPerformance;
-  source: AvatarSource;
+  source: AvatarSource | null;
   subtitle: string;
   subtitleScope: number;
   waitingForSpeech: boolean;
@@ -52,14 +52,15 @@ export const VrmStage: React.FC<VrmStageProps> = ({
 
   useEffect(() => {
     const container = containerRef.current;
-    if (!container) return;
+    if (!container || !source) return;
 
     const scene = new THREE.Scene();
     const isVrm = source.format === "vrm";
+    let contextLost = false;
 
     const camera = new THREE.PerspectiveCamera(
       portraitFov,
-      container.clientWidth / container.clientHeight,
+      container.clientHeight > 0 ? container.clientWidth / container.clientHeight : 16 / 9,
       0.1,
       20
     );
@@ -149,6 +150,7 @@ export const VrmStage: React.FC<VrmStageProps> = ({
     let rafId = 0;
 
     const animate = () => {
+      if (disposed || contextLost) return;
       rafId = requestAnimationFrame(animate);
       const elapsed = clock.getDelta();
       // Keep motion and Ammo physics advancing on the same capped frame step even at low FPS
@@ -237,8 +239,24 @@ export const VrmStage: React.FC<VrmStageProps> = ({
     };
     animate();
 
+    const onContextLost = (event: Event) => {
+      event.preventDefault();
+      contextLost = true;
+      cancelAnimationFrame(rafId);
+      setStatusText("WebGL 上下文丢失，正在等待恢复...");
+    };
+    const onContextRestored = () => {
+      if (disposed) return;
+      contextLost = false;
+      setStatusText(rig ? `${source.name}` : "正在恢复 3D 角色...");
+      clock.getDelta();
+      animate();
+    };
+    renderer.domElement?.addEventListener?.("webglcontextlost", onContextLost, false);
+    renderer.domElement?.addEventListener?.("webglcontextrestored", onContextRestored, false);
+
     const onResize = () => {
-      if (!container) return;
+      if (!container || container.clientWidth <= 0 || container.clientHeight <= 0) return;
       camera.aspect = container.clientWidth / container.clientHeight;
       if (rig) framePortrait(rig, camera, portrait);
       else camera.updateProjectionMatrix();
@@ -251,10 +269,13 @@ export const VrmStage: React.FC<VrmStageProps> = ({
       disposed = true;
       cancelAnimationFrame(rafId);
       resize.disconnect();
+      renderer.domElement?.removeEventListener?.("webglcontextlost", onContextLost, false);
+      renderer.domElement?.removeEventListener?.("webglcontextrestored", onContextRestored, false);
       performanceTrack.bind();
       player?.dispose();
       rig?.dispose();
       renderer.dispose();
+      renderer.forceContextLoss?.();
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
       }
@@ -262,7 +283,7 @@ export const VrmStage: React.FC<VrmStageProps> = ({
   }, [source, gazeRef, readInteraction, performanceTrack]);
 
   return (
-    <div className="stage-wrap" data-format={source.format}>
+    <div className="stage-wrap" data-format={source?.format ?? "loading"}>
       <div ref={containerRef} className="stage-canvas" />
       <div className="stage-badge">{statusText}</div>
       <StageSubtitle key={subtitleScope} text={subtitle} waiting={waitingForSpeech} />

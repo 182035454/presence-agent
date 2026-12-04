@@ -155,7 +155,9 @@ export default function App() {
     return () => healthRequest.current?.abort();
   }, [connected, refreshHealth]);
   const [hasLocalMmd, setHasLocalMmd] = useState<boolean>(false);
-  const [source, setSource] = useState<AvatarSource>(defaultVrm);
+  const [source, setSource] = useState<AvatarSource | null>(null);
+  const [turnActive, setTurnActive] = useState<boolean>(false);
+  const activeServerTurnRef = useRef<{ epoch: number; turnId: number } | null>(null);
   const [mirrored, setMirrored] = useState<boolean>(() => loadMirrored(true));
   const [calibration, setCalibration] = useState<GazeCalibration | null>(() => loadCalibration());
   const calibrationRef = useRef<GazeCalibration | null>(calibration);
@@ -169,13 +171,14 @@ export default function App() {
   const photoTimer = useRef<number | undefined>(undefined);
   const [looking, setLooking] = useState(false);
 
-  // Auto-detect optional local MMD model by verifying real "PMX " binary magic (rejects SPA 200 text/html)
+  // Auto-detect optional local MMD model by verifying real "PMX " binary magic (rejects SPA 200 text/html).
+  // Wait for this quick probe before creating the first WebGLRenderer so we avoid loading VRM then immediately tearing it down.
   useEffect(() => {
     let active = true;
     void probeLocalPmx(localMmd.url).then((valid) => {
-      if (!active || !valid) return;
-      setHasLocalMmd(true);
-      setSource((prev) => (prev === defaultVrm ? localMmd : prev));
+      if (!active) return;
+      if (valid) setHasLocalMmd(true);
+      setSource((prev) => prev ?? (valid ? localMmd : defaultVrm));
     });
     return () => {
       active = false;
@@ -207,6 +210,8 @@ export default function App() {
     if (replacingRequest) firstSpeech.finish();
     else firstSpeech.clear();
     pendingSegmentsRef.current.clear();
+    activeServerTurnRef.current = null;
+    setTurnActive(false);
     window.clearTimeout(subtitleTimer.current);
     setLiveSubtitle("");
     setSpeaking(false);
@@ -229,12 +234,22 @@ export default function App() {
     if (firstSpeech.interrupt(epoch)) {
       performanceTrack.cancel();
       stopWaitingTurn(epoch, Math.max(lastKnownTurnIdRef.current, playerRef.current?.currentTurnId ?? 0));
+      activeServerTurnRef.current = null;
+      setTurnActive(false);
       window.clearTimeout(subtitleTimer.current);
       setLiveSubtitle("");
-    } else {
+    } else if (playerRef.current?.isPlaying) {
       performanceTrack.manualInterrupt(epoch);
+    } else if (activeServerTurnRef.current && activeServerTurnRef.current.epoch === epoch) {
+      // Inter-sentence synthesis gap: segment 1 ended before segment 2 PCM arrived and before turn.done.
+      const tid = activeServerTurnRef.current.turnId;
+      minAcceptedTurnIdRef.current = Math.max(minAcceptedTurnIdRef.current, tid);
+      playerRef.current?.stopTurn(tid);
+      performanceTrack.cancel();
+      clearPlaybackUi();
+      send({ type: "turn.interrupt", mode_epoch: epoch, turn_id: tid });
     }
-  }, [firstSpeech, stopWaitingTurn, performanceTrack]);
+  }, [firstSpeech, stopWaitingTurn, performanceTrack, clearPlaybackUi, send]);
 
   const purgePrivateUi = useCallback(() => {
     setSubtitleScope(n => n + 1);
@@ -278,7 +293,7 @@ export default function App() {
     performanceTrack.cancel();
     playerRef.current?.stopActive(invalidatedFloor);
     clearPlaybackUi(true);
-    playerRef.current?.unlock();
+    playerRef.current?.unlock(true);
     if (!send({ type: "user.message", text, mode_epoch: epoch })) return false;
     finishObservation();
     firstSpeech.start(epoch, invalidatedFloor);
@@ -304,7 +319,10 @@ export default function App() {
     performance: performanceTrack, state: setVoiceState, error: setTurnError, send: sendText,
     onset: () => {
       interactionTick.current++;
-      if (performanceTrack.waiting) interrupt();
+      if (performanceTrack.waiting || activeServerTurnRef.current || observation.current) {
+        interrupt();
+        if (observation.current) finishObservation();
+      }
     },
   }));
   useLayoutEffect(() => {
@@ -334,7 +352,7 @@ export default function App() {
     if (handsFree.enabled || !connected || (mode === "private" && !isControllerRef.current)) return;
     speech.start(epoch, mode === "private", () => {
       if (epoch !== epochRef.current || mode !== modeRef.current || (mode === "private" && !isControllerRef.current)) return;
-      interrupt();
+      manualInterrupt();
       performanceTrack.listen();
     });
   };
@@ -425,7 +443,7 @@ export default function App() {
     gazeRef.current = { x: calibrated.x, y: 0.05, leanIn: 0, glanceMode: "bystander" };
   }, [cancelSpeech, endObject, purgePrivateUi, send, performanceTrack, handsFree]);
 
-  const { videoRef, state: faceState, objectVisible, enabled: cameraEnabled, startCamera, stopCamera, clearCameraError, captureForReview } = useFacePresence({
+  const { videoRef, state: faceState, objectVisible, enabled: cameraEnabled, startCamera, stopCamera, clearCameraError, resetPrimaryLock, captureForReview } = useFacePresence({
     modeRef,
     epochRef,
     mirrored,
@@ -478,6 +496,13 @@ export default function App() {
         finishObservation();
       }
       firstSpeech.finish();
+      if (performanceTrack.waiting && !playerRef.current?.isPlaying) {
+        performanceTrack.cancel();
+      }
+      if (activeServerTurnRef.current?.turnId === turn) {
+        activeServerTurnRef.current = null;
+        setTurnActive(false);
+      }
       setSpeaking(false);
       window.clearTimeout(subtitleTimer.current);
       subtitleTimer.current = window.setTimeout(() => {
@@ -628,7 +653,11 @@ export default function App() {
         if (firstSpeech.onStage(msg, {
           epoch: epochRef.current, mode: modeRef.current, controller: isControllerRef.current,
           turnFloor: minAcceptedTurnIdRef.current, lastTurn: lastKnownTurnIdRef.current,
-        }, stopWaitingTurn)) lastKnownTurnIdRef.current = msg.turn_id;
+        }, stopWaitingTurn)) {
+          lastKnownTurnIdRef.current = msg.turn_id;
+          activeServerTurnRef.current = { epoch: msg.mode_epoch, turnId: msg.turn_id };
+          setTurnActive(true);
+        }
         return;
       }
       if (msg.type === "control.denied") {
@@ -672,26 +701,41 @@ export default function App() {
       }
       interactionTick.current++;
       if (msg.type === "segment.text") {
+        activeServerTurnRef.current = { epoch: msg.mode_epoch, turnId: msg.turn_id };
+        setTurnActive(true);
         const key = `${msg.mode_epoch}-${msg.turn_id}-${msg.segment_id}`;
         showText(key, msg.text, msg.mode);
-        displaySubtitle(msg.text);
+        // Only preview segment.text on the stage subtitle when no earlier segment is actively playing.
+        if (!pendingSegmentsRef.current.size && !player.isPlaying) {
+          displaySubtitle(msg.text);
+        }
       } else if (msg.type === "turn.done") {
         doneTurn = msg.turn_id;
+        if (activeServerTurnRef.current?.turnId === msg.turn_id) {
+          activeServerTurnRef.current = null;
+          setTurnActive(false);
+        }
         finishSubtitle(doneTurn);
       } else if (msg.type === "turn.error") {
         firstSpeech.finish();
+        if (activeServerTurnRef.current?.turnId === msg.turn_id) {
+          activeServerTurnRef.current = null;
+          setTurnActive(false);
+        }
         if (msg.source === "tts") {
           failedVoiceTurn = msg.turn_id;
           player.stopActive(msg.turn_id);
-          performanceTrack.cancel();
           pendingSegmentsRef.current.clear();
           setSpeaking(false);
         }
+        performanceTrack.cancel();
         setTurnError(msg.message || (msg.source === "tts" ? "语音合成失败，已保留文字回复。" : "对话服务暂时不可用，请稍后再试。"));
         doneTurn = msg.turn_id;
         finishSubtitle(doneTurn);
       } else if (msg.type === "segment.begin") {
         if (msg.turn_id === failedVoiceTurn) return;
+        activeServerTurnRef.current = { epoch: msg.mode_epoch, turnId: msg.turn_id };
+        setTurnActive(true);
         const ok = player.beginSegment(msg.mode_epoch, msg.turn_id, msg.segment_id, msg.text);
         if (!ok) return;
         const key = `${msg.mode_epoch}-${msg.turn_id}-${msg.segment_id}`;
@@ -709,10 +753,20 @@ export default function App() {
         player.markSegmentEnd(msg.mode_epoch, msg.turn_id, msg.segment_id);
       } else if (msg.type === "obs.candidate") {
         const obs = observation.current;
-        if (!obs || obs.id !== msg.obs_id || !isControllerRef.current || modeRef.current !== "private"
-            || (!obs.manual && (!objectVisible.current || holdingSpeech.current || handsFree.busy || performanceTrack.waiting
-              || pendingSegmentsRef.current.size || player.isPlaying))) return;
+        if (!obs || obs.id !== msg.obs_id || !isControllerRef.current || modeRef.current !== "private") return;
+        if (!obs.manual && (!objectVisible.current || holdingSpeech.current || handsFree.busy || performanceTrack.waiting
+            || pendingSegmentsRef.current.size || player.isPlaying)) {
+          endObject();
+          return;
+        }
         window.clearTimeout(photoTimer.current);
+        photoTimer.current = window.setTimeout(() => {
+          const cur = observation.current;
+          if (cur && cur.id === msg.obs_id && cur.turnId === undefined) {
+            if (cur.manual) setTurnError("看物回应超时，请再试一次。");
+            endObject();
+          }
+        }, 25000);
         ws.send(
           JSON.stringify({
             type: "obs.accept",
@@ -789,12 +843,12 @@ export default function App() {
 
   const handleResumePrivate = () => {
     if (!canResumePrivate || (cameraEnabled && !isFreshSingleFace(faceState))) return;
-    playerRef.current?.unlock();
+    playerRef.current?.unlock(true);
     send({ type: "resume.private", mode_epoch: epochRef.current });
   };
 
   const handleSimulateMug = () => {
-    playerRef.current?.unlock();
+    playerRef.current?.unlock(true);
     if (!beginObject("猫猫杯", "", true)) return;
     gazeRef.current = { x: -0.55, y: -0.05, leanIn: 0.85, glanceMode: "object" };
   };
@@ -803,7 +857,7 @@ export default function App() {
     if (!file.name.toLowerCase().endsWith(".vrm")) return;
     setSource({ format: "vrm", url: URL.createObjectURL(file), name: file.name });
   };
-  useEffect(() => () => { if (source.url.startsWith("blob:")) URL.revokeObjectURL(source.url); }, [source]);
+  useEffect(() => () => { if (source?.url.startsWith("blob:")) URL.revokeObjectURL(source.url); }, [source]);
 
   const toggleMirrored = () => {
     setMirrored((value) => {
@@ -922,7 +976,7 @@ export default function App() {
   return (
     <div
       className="app-shell"
-      onPointerDown={() => playerRef.current?.unlock()}
+      onPointerDown={() => playerRef.current?.unlock(true)}
       onDragOver={(e) => e.preventDefault()}
       onDrop={(e) => {
         e.preventDefault();
@@ -970,14 +1024,19 @@ export default function App() {
           {snapshot.mode === "private" ? (
             <button disabled={!connected} onClick={() => triggerPrivacyCut(0)}>切换到公开模式</button>
           ) : (
-            <button className="primary-btn" disabled={!canResumePrivate} onClick={handleResumePrivate}>
-              {cameraEnabled
-                ? freshSingleFace ? "画面仅检测到 1 张脸 · 请人工确认无旁人后点“接着聊”"
-                  : faceState.cameraStale ? "摄像头画面未刷新，暂不可恢复"
-                  : faceState.primaryLost ? "主脸跟踪已中断，请确认环境后重新开启摄像头"
-                  : "等待稳定的单人画面"
-                : "请确认无旁人后点“接着聊”"}
-            </button>
+            <>
+              {isController && cameraEnabled && faceState.primaryLost && !faceState.cameraStale && faceState.faceCount === 1 && (
+                <button type="button" onClick={resetPrimaryLock}>确认仅本人 · 重新锁定主脸</button>
+              )}
+              <button className="primary-btn" disabled={!canResumePrivate} onClick={handleResumePrivate}>
+                {cameraEnabled
+                  ? freshSingleFace ? "画面仅检测到 1 张脸 · 请人工确认无旁人后点“接着聊”"
+                    : faceState.cameraStale ? "摄像头画面未刷新，暂不可恢复"
+                    : faceState.primaryLost ? "主脸跟踪已中断，请确认仅本人后重新锁定或重开摄像头"
+                    : "等待稳定的单人画面"
+                  : "请确认无旁人后点“接着聊”"}
+              </button>
+            </>
           )}
           <button aria-expanded={inspectOpen} aria-controls="debug-drawer" onClick={() => {
             closeMemory();
@@ -1188,7 +1247,7 @@ export default function App() {
                 : "公开输入，回车发送"
             }
           />
-          {(speaking || waitingForSpeech) && canChat && <button type="button" className="warn-btn" onClick={manualInterrupt} title="Esc">打断</button>}
+          {(speaking || waitingForSpeech || turnActive || looking) && canChat && <button type="button" className="warn-btn" onClick={manualInterrupt} title="Esc">打断</button>}
           <button
             type="button"
             className="hold-speech"

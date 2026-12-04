@@ -26,6 +26,7 @@ _UPSTREAM_SECONDS = 45.0
 _NO_STORE = {"Cache-Control": "no-store"}
 _PCM_FORMAT = struct.pack("<HHIIHH", 1, 1, 16000, 32000, 2, 16)
 _ZEROS = bytes(8192)
+_STT_SEMAPHORE = asyncio.Semaphore(2)
 _private_upload = ContextVar("private_stt_upload", default=False)
 
 
@@ -121,12 +122,27 @@ def _canonical_wav(raw: bytearray) -> BytesIO | None:
 
 async def _transcribe(base: SplitResult, cfg: Settings, audio: BytesIO) -> str:
     url = base._replace(path=base.path.rstrip("/") + "/audio/transcriptions").geturl()
-    headers = {"Content-Type": "audio/wav", "Accept-Encoding": "identity"}
+    with audio.getbuffer() as buf:
+        content_length = len(buf)
+    headers = {
+        "Content-Type": "audio/wav",
+        "Accept-Encoding": "identity",
+        "Content-Length": str(content_length),
+    }
     if cfg.stt_api_key:
         headers["Authorization"] = "Bearer " + cfg.stt_api_key
+
+    async def _stream_audio():
+        audio.seek(0)
+        while True:
+            chunk = audio.read(32768)
+            if not chunk:
+                break
+            yield chunk
+
     async with AsyncClient(trust_env=False, follow_redirects=False, timeout=_UPSTREAM_SECONDS) as upstream:
-        async with upstream.stream("POST", url, headers=headers, content=audio.getvalue()) as response:
-            if response.status_code != 200 or response.headers.get("content-encoding", "identity") != "identity":
+        async with upstream.stream("POST", url, headers=headers, content=_stream_audio()) as response:
+            if response.status_code != 200 or response.headers.get("content-encoding", "identity").lower() != "identity":
                 raise ValueError("stt response rejected")
             body = bytearray()
             try:
@@ -136,6 +152,8 @@ async def _transcribe(base: SplitResult, cfg: Settings, audio: BytesIO) -> str:
                     body.extend(chunk)
                 result = json.loads(body)
             finally:
+                with memoryview(body) as view:
+                    _wipe(view)
                 body.clear()
     text = result.get("text") if isinstance(result, dict) and "error" not in result else None
     if not isinstance(text, str) or len(text) > 8192:
@@ -181,43 +199,44 @@ async def handle_local_stt(
 
     async def process_audio() -> JSONResponse:
         nonlocal body_received
-        raw = bytearray()
-        try:
-            async for chunk in request.stream():
-                if not authorize(token, epoch):
-                    return _reject(409, "private_scope_changed")
-                if len(raw) + len(chunk) > MAX_WAV_BYTES:
-                    return _reject(413, "audio_too_large")
-                raw.extend(chunk)
-            if length is not None and int(length) != len(raw):
-                return _reject(400, "invalid_length")
-            audio = _canonical_wav(raw)
-        except ClientDisconnect:
-            return _reject(409, "private_scope_changed")
-        finally:
-            with memoryview(raw) as view:
-                _wipe(view)
-            raw.clear()
-        if audio is None:
-            return _reject(400, "invalid_wav")
-        with audio, _wipe_on_close(audio):
-            if await request.is_disconnected() or not authorize(token, epoch):
-                return _reject(409, "private_scope_changed")
-            body_received = True
-            if not _has_voice_energy(audio):
-                return JSONResponse({"text": "", "mode_epoch": epoch}, headers=_NO_STORE)
-            mark = _private_upload.set(True)
+        async with _STT_SEMAPHORE:
+            raw = bytearray()
             try:
-                text = await asyncio.wait_for(_transcribe(base, cfg, audio), _UPSTREAM_SECONDS)
-                if not authorize(token, epoch):
-                    return _reject(409, "private_scope_changed")
-                return JSONResponse({"text": text, "mode_epoch": epoch}, headers=_NO_STORE)
-            except (asyncio.TimeoutError, httpx.TimeoutException):
-                return _reject(504, "local_stt_timeout")
-            except Exception:
-                return _reject(502, "local_stt_failed")
+                async for chunk in request.stream():
+                    if not authorize(token, epoch):
+                        return _reject(409, "private_scope_changed")
+                    if len(raw) + len(chunk) > MAX_WAV_BYTES:
+                        return _reject(413, "audio_too_large")
+                    raw.extend(chunk)
+                if length is not None and int(length) != len(raw):
+                    return _reject(400, "invalid_length")
+                audio = await asyncio.to_thread(_canonical_wav, raw)
+            except ClientDisconnect:
+                return _reject(409, "private_scope_changed")
             finally:
-                _private_upload.reset(mark)
+                with memoryview(raw) as view:
+                    _wipe(view)
+                raw.clear()
+            if audio is None:
+                return _reject(400, "invalid_wav")
+            with audio, _wipe_on_close(audio):
+                if await request.is_disconnected() or not authorize(token, epoch):
+                    return _reject(409, "private_scope_changed")
+                body_received = True
+                if not await asyncio.to_thread(_has_voice_energy, audio):
+                    return JSONResponse({"text": "", "mode_epoch": epoch}, headers=_NO_STORE)
+                mark = _private_upload.set(True)
+                try:
+                    text = await asyncio.wait_for(_transcribe(base, cfg, audio), _UPSTREAM_SECONDS)
+                    if not authorize(token, epoch):
+                        return _reject(409, "private_scope_changed")
+                    return JSONResponse({"text": text, "mode_epoch": epoch}, headers=_NO_STORE)
+                except (asyncio.TimeoutError, httpx.TimeoutException):
+                    return _reject(504, "local_stt_timeout")
+                except Exception:
+                    return _reject(502, "local_stt_failed")
+                finally:
+                    _private_upload.reset(mark)
 
     pending = asyncio.create_task(process_audio())
     try:

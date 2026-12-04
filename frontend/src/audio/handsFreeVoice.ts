@@ -80,6 +80,7 @@ export class HandsFreeVoice {
         let probability = this.detector.probability(this.partial);
         if (playing && probability >= .55 && this.host.playbackEcho(this.partial)) {
           probability = 0;
+          this.detector.suppressEcho();
           this.partial.fill(0); // Keep the timing in pre-roll without replaying a confirmed echo to Whisper.
         }
         const barged = this.host.performance.feedMicFrame(this.partial, MIC_RATE, probability);

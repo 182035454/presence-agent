@@ -1,5 +1,6 @@
 export type SpeechWaitPhase = "idle" | "thinking" | "thinking-long" | "preparing";
-type PendingRequest = { epoch: number; afterTurn: number; preparing: boolean };
+type PendingRequest = { epoch: number; afterTurn: number; preparing: boolean; cancelledAt?: number };
+const STALE_CANCEL_MS = 5000;
 type StageMessage = { stage?: string; mode?: string; mode_epoch?: number; turn_id?: number; obs_id?: string };
 type WaitScope = { mode: string; epoch: number; controller: boolean; turnFloor: number; lastTurn: number };
 
@@ -14,7 +15,12 @@ export class FirstSpeechWait {
 
   start(epoch: number, afterTurn: number) {
     this.finish();
-    this.cancelled = this.cancelled.filter(r => r.epoch === epoch);
+    const now = Date.now();
+    // Drop expired cancelled entries whose request never produced a server turn_id so they
+    // cannot linger indefinitely and kill a much later legitimate turn.
+    this.cancelled = this.cancelled.filter(
+      r => r.epoch === epoch && (r.cancelledAt === undefined || now - r.cancelledAt < STALE_CANCEL_MS)
+    );
     const request = { epoch, afterTurn, preparing: false };
     this.request = request;
     this.notify("thinking");
@@ -46,12 +52,16 @@ export class FirstSpeechWait {
 
   interrupt(epoch: number) {
     if (!this.request || this.request.epoch !== epoch) return false;
-    this.cancelled.push(this.request);
+    this.cancelled.push({ ...this.request, cancelledAt: Date.now() });
     this.finish();
     return true;
   }
 
   takeCancelledTurn(epoch: number, turn: number) {
+    const now = Date.now();
+    this.cancelled = this.cancelled.filter(
+      r => r.cancelledAt === undefined || now - r.cancelledAt < STALE_CANCEL_MS
+    );
     const first = this.cancelled[0];
     if (!first || first.epoch !== epoch || !Number.isSafeInteger(turn) || turn <= first.afterTurn) return false;
     this.cancelled.shift();

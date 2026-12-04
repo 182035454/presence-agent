@@ -21,7 +21,10 @@ const inside=(parent,file)=>{const rel=relative(parent,file);return rel!=="" && 
 const names=["idle_loop","LookAround","Thinking","Relax","Sleepy","Blush"];
 const moods=["neutral","gentle","happy","sad","surprised","thinking","shy","angry"];
 const vowels=["aa","ih","ou","ee","oh"];
+const selection=process.argv.slice(2).join(" ");
+assert(["","--only=motion","--only=pmx-emotions"].includes(selection),"Optional: --only=motion or --only=pmx-emotions");
 const rowsFor=phase=>phase==="motion"?["reference",...names.map(n=>"peak-"+n),"torso-reference",...names.map(n=>"torso-"+n),"return-0","return-05","return-2"]
+  :phase==="emotions"?[...moods.map(n=>"emotion-"+n),"emotion-repeat"]
   :["rest",...vowels.map(n=>"vowel-"+n),"closed",...vowels.map(n=>"strong-"+n),...moods.map(n=>"emotion-"+n),"repeat"];
 const manifest={started:iso(),output:out,static:[],runtime:{},runs:[]};
 console.log("OUTPUT "+out);
@@ -29,7 +32,7 @@ console.log("OUTPUT "+out);
 async function assets() {
   const publicDir=await realpath(join(front,"public")), entry=await realpath(join(fixture,"browser.mjs"));
   const allowedSrc=new Set(["vrm/avatarRig.ts","vrm/vrmaPlayer.ts","vrm/faceBindings.ts","vrm/protectFaceVertices.ts",
-    "vrm/pmxMouth.ts","vrm/pmxPhysicsProfile.ts","vrm/mmdPhysics.ts","vrm/phraseEmotion.ts","audio/lipSyncEngine.ts"]
+    "vrm/pmxMouth.ts","vrm/pmxArmClearance.ts","vrm/pmxPhysicsProfile.ts","vrm/mmdPhysics.ts","vrm/phraseEmotion.ts","audio/lipSyncEngine.ts"]
     .map(p=>resolve(front,"src",p)));
   const bundle=await build({absWorkingDir:front,entryPoints:[entry],bundle:true,write:false,format:"esm",platform:"browser",
     target:"es2022",logLevel:"silent",metafile:true,plugins:[{name:"read-pinned-runtime",setup(b){
@@ -95,6 +98,7 @@ async function run(routes,format,phase){
   const key=format+"-"+phase, raw=join(out,key);await mkdir(raw);
   const scratch=await mkdtemp(join(temp,"portrait-edge-profile-"));
   const want=new Set(rowsFor(phase).flatMap(r=>["m30","front","p30"].map(v=>r+"-"+v)));
+  if(phase==="motion")for(const n of names)for(const v of ["m60","p60"])want.add("oblique-"+n+"-"+v);
   const run={format,phase,started:iso(),isolation:[],helperEvents:[],served:{},rejected:{proxy:0,unknown:0,connect:0},png:{},progress:[]};
   manifest.runs.push(run);await json(join(out,"manifest.json"),manifest);
   const done=Promise.withResolvers();done.promise.catch(()=>{});
@@ -119,7 +123,9 @@ async function run(routes,format,phase){
         if(url.startsWith("/frame/") && want.has(url.slice(7))){
           const name=url.slice(7);
           assert(!run.png[name],"Duplicate frame");const buf=await limitBody(req,12_000_000);
-          assert(buf.subarray(0,8).equals(Buffer.from("89504e470d0a1a0a","hex")));assert.equal(buf.readUInt32BE(16),960);assert.equal(buf.readUInt32BE(20),864);
+          assert(buf.subarray(0,8).equals(Buffer.from("89504e470d0a1a0a","hex")));
+          const wide=/^(torso|oblique)-/.test(name);
+          assert.equal(buf.readUInt32BE(16),wide?1360:960);assert.equal(buf.readUInt32BE(20),wide?960:864);
           await writeFile(join(raw,name+".png"),buf,{flag:"wx"});run.png[name]=sha(buf);return res.writeHead(204).end();
         }
         if(["/done","/failure","/progress"].includes(url)){
@@ -177,7 +183,8 @@ async function run(routes,format,phase){
 }
 try{
   const routes=await assets();
-  for(const phase of ["motion","face"]) for(const fmt of ["vrm","pmx"]) await run(routes,fmt,phase);
+  if(selection==="--only=pmx-emotions")await run(routes,"pmx","emotions");
+  else for(const phase of (selection==="--only=motion"?["motion"]:["motion","face"])) for(const fmt of ["vrm","pmx"]) await run(routes,fmt,phase);
   manifest.completed=iso();await json(join(out,"manifest.json"),manifest);
   console.log("VERIFIED "+out);
 }catch(error){

@@ -107,13 +107,21 @@ async function faceCases(t,rig,layout) {
       const now={brow:layout.brow.map(i=>screen(mesh,i,camera)),...cheekPose(mesh,layout,camera)};
       for(const [other,prior] of Object.entries(poses)) {
         const signal=cue(now,prior);
-        const threshold=other==="neutral" ? ({happy:2,sad:4,surprised:2,angry:5}[mood]??1) : 1;
+        const threshold=other==="neutral" ? ({happy:2,sad:8,surprised:2,angry:8}[mood]??1) : 1;
         if(other==="neutral") neutralCue[mood]=[round(signal.px),now.visible.filter(Boolean).length];
         if(!signal.tint && !(signal.px>=threshold)) fail.push(`${other}/${mood}=${round(signal.px)}px (<${threshold})`);
       }
       poses[mood]=now;
       if(mood==="shy") assert.ok(now.visible.filter(Boolean).length>=Math.ceil(layout.cheek.length/2),
         "At least half of the cheek patch must emerge from the skin at the shy apex");
+    }
+    const neutral=poses.neutral.brow, center=neutral.reduce((sum,p)=>sum+p[0],0)/neutral.length;
+    const ordered=neutral.map((p,i)=>[Math.abs(p[0]-center),i]).sort((a,b)=>a[0]-b[0]).map(p=>p[1]);
+    const count=Math.max(1,Math.floor(ordered.length/4));
+    for(const [mood,direction] of [["sad",1],["angry",-1]]){
+      const mean=ids=>ids.reduce((sum,i)=>sum+poses[mood].brow[i][1]-neutral[i][1],0)/ids.length;
+      const tilt=mean(ordered.slice(0,count))-mean(ordered.slice(-count));
+      assert.ok(direction*tilt>3,`${mood} needs a readable inner/outer brow angle; got ${round(tilt)} px`);
     }
     t.diagnostic(`Mood vs neutral [P90 pixels, cheek vertices in front of skin]: ${JSON.stringify(neutralCue)}`);
     assert.deepEqual(fail,[],"A morph weight or an occluded overlay alone is insufficient");

@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import { getMmdBones, portraitBottomY, portraitFov } from "./avatarRig.ts";
+import { garmentForearmDirection, loweredArmDirection, pmxArmSpread } from "./pmxArmClearance.ts";
 
 export type MmdPhysicsProfile = "portrait" | "full" | "off";
 export interface PhysicsStats {
@@ -41,7 +42,7 @@ export function selectPortraitBodies(mesh: THREE.SkinnedMesh, { rigidBodies, con
   const chestY = chest?.y ?? headY - height * 0.16;
   const bottom = portraitBottomY(headY, height, chest?.y);
   const slope = Math.tan(THREE.MathUtils.degToRad(portraitFov / 2));
-  const restArms = new Map<THREE.Object3D, { pivot: THREE.Vector3; rotation: THREE.Quaternion }>();
+  const restArms = new Map<THREE.Object3D, { pivot: THREE.Vector3; posed: THREE.Vector3; rotation: THREE.Quaternion }>();
   const regions = new Map<THREE.Object3D, { region: Region; point: THREE.Vector3 }>();
   function mark(bone: THREE.Bone | undefined, region: Region) {
     if (bone) regions.set(bone, { region, point: point(bone)! });
@@ -51,13 +52,20 @@ export function selectPortraitBodies(mesh: THREE.SkinnedMesh, { rigidBodies, con
   mark(frame.head, "head"); mark(frame.neck, "head");
   for (const side of ["left", "right"] as const) {
     const arm = point(frame[`${side}UpperArm`]), elbow = point(frame[`${side}LowerArm`]);
-    const down = new THREE.Vector3(side === "left" ? 0.2 : -0.2, -1, 0.08).normalize();
-    const rest = arm && elbow && { pivot: arm, rotation: new THREE.Quaternion()
-      .setFromUnitVectors(elbow.sub(arm).normalize(), down) };
+    const sign = side === "left" ? 1 : -1, spread = pmxArmSpread(mesh, frame);
+    const down = loweredArmDirection(sign, spread), forearm = garmentForearmDirection(sign, spread);
+    const rest = arm && elbow && { pivot: arm, posed: arm, rotation: new THREE.Quaternion()
+      .setFromUnitVectors(elbow.clone().sub(arm).normalize(), down) };
+    const hand = point(frame[`${side}Hand`]);
+    const lowerRest = rest && hand && elbow && forearm ? {
+      pivot: elbow, posed: elbow.clone().sub(rest.pivot).applyQuaternion(rest.rotation).add(rest.posed),
+      rotation: new THREE.Quaternion().setFromUnitVectors(hand.sub(elbow).normalize(),forearm),
+    } : rest;
     for (const part of ["Shoulder", "UpperArm", "LowerArm", "Hand"] as const) {
       const bone = frame[`${side}${part}`];
       mark(bone, "arm");
-      if (bone && rest) restArms.set(bone, rest);
+      const pose = part === "LowerArm" || part === "Hand" ? lowerRest : rest;
+      if (bone && pose) restArms.set(bone, pose);
     }
   }
 
@@ -74,7 +82,7 @@ export function selectPortraitBodies(mesh: THREE.SkinnedMesh, { rigidBodies, con
     const attachment = anchor && regions.get(anchor);
     posed.copy(center);
     const armRest = anchor && restArms.get(anchor);
-    if (armRest) posed.sub(armRest.pivot).applyQuaternion(armRest.rotation).add(armRest.pivot);
+    if (armRest) posed.sub(armRest.pivot).applyQuaternion(armRest.rotation).add(armRest.posed);
     // A rear veil is visible lower than a front sleeve. Pad the frustum for its
     // thickness, breathing and speaking gestures, before pruning disconnected links.
     const padding = attachment?.region === "arm" ? (armRest ? 0.025 : 0.068) : 0.045;

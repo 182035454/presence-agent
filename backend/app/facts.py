@@ -19,19 +19,20 @@ _KNOWN_TOPICS = r"生日礼物|生日礼品|生日|礼物|礼品|租房子?|租�
 _NON_TOPIC = (
     r"我|你|用户|室友|舍友|本人|自己|她|他|喜欢|不再|讨厌|偏好|喜好|过敏|忌口|预算|价位|记住|记得|忘|"
     r"之前|以前|曾经|目前|最近|现在|刚才|原来|定过|改成|改为|还有|另外|顺便|请问|多少|什么|哪|"
-    r"表示|说过|已确认|进行中|是|，|。"
+    r"表示|说过|已确认|进行中|是|不|没|无|太|挺|很|非常|比较|最|更|蛮|有点|有些|，|。"
 )
 _TOPIC_START = r"(?:(?<![\w])|(?<=我的)|(?<=关于)|(?<=请问)|(?<=记住)|(?<=我对)|(?<=我在))"
-_FREE_TOPIC = rf"{_TOPIC_START}(?:(?!{_NON_TOPIC})[\w·-]){{1,32}}?"
+_FREE_TOPIC = rf"{_TOPIC_START}(?![\d零一二两三四五六七八九十百千万]+(?:块钱|元|块)?(?:以内|左右|上下)?(?:的)?(?:预算|价位))(?:(?!{_NON_TOPIC})[\w·-]){{1,32}}?"
 _TOPIC = rf"(?:{_KNOWN_TOPICS}|[「“《][\w ·-]{{1,64}}[」”》]|{_FREE_TOPIC})"
 _TOPIC_LINK = r"\s*(?:的时候|方面|这方面|这边|这块|的话|时|上)?(?:每个?月)?(?:的)?\s*"
-_AMOUNT = r"\d+(?:\.\d+)?|[零一二两三四五六七八九十百千万]+"
+_AMOUNT_UNIT = r"(?:\d+(?:\.\d+)?(?:\s*[万千百wWkK])?|[零一二两三四五六七八九十百千万]+)"
+_AMOUNT = rf"{_AMOUNT_UNIT}(?:(?:到|至|~|-){_AMOUNT_UNIT})?"
 _BUDGET = r"(?:预算|价位)"
 _BUDGET_PREFIX = rf"(?:(?P<topic>{_TOPIC}){_TOPIC_LINK})?(?:我的|目前|现在)?{_BUDGET}"
 _BUDGET_SPAN_RE = re.compile(
     rf"{_BUDGET_PREFIX}(?:(?!预算|价位)[^，,。！!？?；;\n]){{0,12}}?(?P<amount>{_AMOUNT})"
     r"\s*(?:块钱|元|块)?(?P<limit>以内|左右|上下)?"
-    rf"|(?P<before>{_AMOUNT})\s*(?:块钱|元|块)\s*(?P<before_limit>以内|左右|上下)的?{_BUDGET}"
+    rf"|(?P<before>{_AMOUNT})\s*(?:块钱|元|块)\s*(?P<before_limit>以内|左右|上下)?的?{_BUDGET}"
 )
 _OWNER = r"室友|舍友|用户|本人|自己|我"
 _LIKE = r"偏好|偏爱|喜欢|喜好|爱喝|爱吃"
@@ -146,7 +147,7 @@ _ALLERGY_ITEM_RE = re.compile(
 _ALLERGY_STOP_PREFIX = re.compile(
     r"^(?:更正一下|纠正一下|改一下|其实|另外|顺便|还有|而且|对了|现在|已经|目前|用户|我|自己|本人|也|还|都|对|吃|喝|关于)+"
 )
-_ALLERGY_BAD_CHARS = re.compile(r"[不没无非别吗呢？?]|了$")
+_ALLERGY_BAD_CHARS = re.compile(r"[吗呢？?]|了$|^(?:不|没|别)|(?:不能|不会|不是|没有|不要|不再)")
 _ADDITIVE_RE = re.compile(r"(也喜欢|还喜欢|另外|顺便|除此之外|加上|补充)")
 _CORRECTION_RE = re.compile(r"(改[成到为]|换[成到为]|不再|其实不|不是.+而是|降到|涨到|取消|更正|纠正)")
 _ROOMMATE_PREF_RE = re.compile(r"(室友|舍友).{0,12}(喜欢|讨厌|爱吃|爱喝|爱|不喜欢|不再喜欢|偏爱|想要)")
@@ -156,7 +157,7 @@ _PREF_MOD = (r"(?:也|还|都|特别|非常|挺|蛮|比较|最|更|很|平时|�
              r"突然|忽然|有点|有些|开始|变得|真的?|实在|太|超级|超|好像|反而|确实)*")
 _PREF_NEG = r"(?:不再|早就?不|不)(?:怎么|太|再)?"
 _ITEM_PREF_RE = re.compile(
-    rf"(?:(?P<owner>{_OWNER}|她|他|对方)\s*{_PREF_MOD}|^(?:已经)?(?=不再))"
+    rf"(?:(?P<owner>{_OWNER}|她|他|对方)\s*{_PREF_MOD}|^(?:已经|其实|也|还)?(?={_PREF_NEG}))"
     rf"\s*(?P<neg>{_PREF_NEG})?(?P<verb>喜欢|爱喝|爱吃|偏爱|讨厌)(?:喝|吃|看|玩)?\s*"
     r"(?P<items>[\u4e00-\u9fffA-Za-z0-9、和与及]{1,16})"
 )
@@ -189,8 +190,10 @@ def is_question_text(text: str) -> bool:
     if _QUESTION_END_RE.search(clean):
         return True
     if _QUESTION_WORD_RE.search(clean):
-        # Allow declarative statements containing digits + explicit assignment unless clearly interrogative
-        if re.search(r"(多少|什么|哪个|哪里|哪种|吗|呢|是不是|有没有|记得.*吗)", clean):
+        # Allow declarative statements ending with a soft modal particle ("住在海淀区呢。")
+        if re.search(r"(多少|什么|哪个|哪里|哪种|吗|是不是|有没有|记得.*吗)", clean):
+            return True
+        if re.fullmatch(r"(?:那|你|她|他|它|这个|那个|预算|礼物|室友).{0,4}呢[。！？!?]?", clean):
             return True
     return False
 
@@ -227,26 +230,56 @@ def _clean_allergen_items(raw_segment: str) -> list[str]:
     return items
 
 
-def extract_private_forget_ops(text: str, owner_names: tuple[str, ...] = ()) -> list[tuple] | None:
-    """None means ordinary input. Even an unresolved explicit request must not be learned."""
+_FORGET_IMPERATIVE_RE = re.compile(
+    r"^(?:请(?:你|帮我)?|麻烦(?:你)?|帮我|你(?:可以|能不能)?|能不能|可以|忘掉|抹掉|清除|(?:不要|别)(?:再)?(?:记|保存))"
+)
+_FORGET_EXPLICIT_TAIL_RE = re.compile(r"(?:记忆|记录|信息|这件事|吧|好吗|可以吗)$")
+
+
+def split_private_forget_ops(text: str, owner_names: tuple[str, ...] = ()) -> tuple[list[tuple] | None, str]:
+    """Split explicit forget clauses from ordinary follow-up clauses. Returns (None, text) for normal chat."""
     clean = text.strip(_PUNCT)
     # A command may follow a greeting or occupy one clause of a longer utterance.
     # Do this before the ordinary clause splitter can split "忘掉我喜欢…" at "我".
     if not re.search(r"忘|删|清除|抹掉|(?:别|不要)(?:再)?(?:记|保存)", clean):
-        return None
+        return None, text
     if re.match(r"^(?:假如|如果|假设|举例|比如|例如|假使|假装|要是)", clean):
-        return None
-    ops = []
+        return None, text
+    ops: list[tuple] = []
+    other_clauses: list[str] = []
     requested = False
     for clause in re.split(r"[，,。；;！!\n]+|(?:并且|而且)", clean):
         clause = clause.strip()
+        if not clause:
+            continue
         if re.match(r"你(?:是不是|已经)?忘", clause) and re.search(r"吗|没|[?？]", text):
+            other_clauses.append(clause)
             continue
         match = _FORGET_REQUEST_RE.fullmatch(clause)
         if match:
+            clause_ops = _forget_target_ops(match, owner_names)
+            has_imperative = bool(_FORGET_IMPERATIVE_RE.search(clause) or _FORGET_EXPLICIT_TAIL_RE.search(clause))
+            is_bare_past_statement = (
+                not has_imperative
+                and clause.endswith("了")
+                and (not clause_ops or all(op[0] == "forget_entity" for op in clause_ops))
+            )
+            if is_bare_past_statement:
+                other_clauses.append(clause)
+                continue
             requested = True
-            ops.extend(_forget_target_ops(match, owner_names))
-    return ops if requested else None
+            ops.extend(clause_ops)
+        else:
+            other_clauses.append(clause)
+    if not requested:
+        return None, text
+    return ops, "，".join(other_clauses)
+
+
+def extract_private_forget_ops(text: str, owner_names: tuple[str, ...] = ()) -> list[tuple] | None:
+    """None means ordinary input. Even an unresolved explicit request must not be learned."""
+    ops, _ = split_private_forget_ops(text, owner_names)
+    return ops
 
 
 def _forget_target_ops(match: re.Match, owner_names: tuple[str, ...]) -> list[tuple]:

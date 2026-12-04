@@ -6,6 +6,7 @@ import { VRMLookAtQuaternionProxy } from "@pixiv/three-vrm-animation";
 import type { MmdPhysicsProfile, PhysicsStats } from "./pmxPhysicsProfile.ts";
 import { bindPmxFace, bindVrmFace, unitWeight, type RigEmotion } from "./faceBindings.ts";
 import { bindPmxMouth } from "./pmxMouth.ts";
+import { garmentForearmDirection, loweredArmDirection, pmxArmSpread } from "./pmxArmClearance.ts";
 
 export interface AvatarSource { format: "vrm" | "pmx"; url: string; name: string; profile?: MmdPhysicsProfile }
 
@@ -64,6 +65,34 @@ export interface AvatarRig {
   dispose(): void;
 }
 
+function compactPmxMorphs(mesh: THREE.SkinnedMesh, usedIndices: Iterable<number>): Map<number, number> | null {
+  const influences = mesh.morphTargetInfluences;
+  if (!influences || !influences.length) return null;
+  const kept = Array.from(new Set(
+    Array.from(usedIndices).filter(i => Number.isInteger(i) && i >= 0 && i < influences.length)
+  )).sort((a, b) => a - b);
+  if (!kept.length || kept.length >= influences.length) return null;
+  const oldToNew = new Map<number, number>(kept.map((oldIdx, newIdx) => [oldIdx, newIdx]));
+  const geom = mesh.geometry;
+  const nextAttrs: typeof geom.morphAttributes = {};
+  for (const [attrName, list] of Object.entries(geom.morphAttributes)) {
+    if (Array.isArray(list) && list.length === influences.length) {
+      nextAttrs[attrName] = kept.map(oldIdx => list[oldIdx]);
+    } else if (list) {
+      nextAttrs[attrName] = list;
+    }
+  }
+  geom.morphAttributes = nextAttrs;
+  const nextDict: Record<string, number> = {};
+  for (const [name, oldIdx] of Object.entries(mesh.morphTargetDictionary ?? {})) {
+    const mapped = oldToNew.get(oldIdx);
+    if (mapped !== undefined) nextDict[name] = mapped;
+  }
+  mesh.morphTargetDictionary = nextDict;
+  mesh.morphTargetInfluences = new Array(kept.length).fill(0);
+  return oldToNew;
+}
+
 async function mmdRig(mesh: THREE.SkinnedMesh, profile: MmdPhysicsProfile = "portrait"): Promise<AvatarRig> {
   const { loadMmdPhysics } = await import("./mmdPhysics.ts");
   let physics: Awaited<ReturnType<typeof loadMmdPhysics>> | undefined = await loadMmdPhysics(mesh, profile);
@@ -73,10 +102,25 @@ async function mmdRig(mesh: THREE.SkinnedMesh, profile: MmdPhysicsProfile = "por
     mesh.skeleton.boneInverses[mesh.skeleton.bones.indexOf(eye)].clone().invert());
   const vowels = bindPmxMouth(mesh, morphs, bones.leftEye && bones.rightEye ?
     bindPoint(bones.leftEye).distanceTo(bindPoint(bones.rightEye)) : 0);
-  const mouthIndex = vowels.get("あ");
+  let mouthIndex = vowels.get("あ");
   let usingVowels = false;
-  const blinkIndex = morphs.get("まばたき") ?? morphs.get("眨眼") ?? morphs.get("blink");
+  let blinkIndex = morphs.get("まばたき") ?? morphs.get("眨眼") ?? morphs.get("blink");
   const face = bindPmxFace(mesh, morphs, [blinkIndex, ...vowels.values()]);
+  // Prune unbound PMX morph targets BEFORE first render so Three.js WebGLMorphtargets
+  // does not allocate a ~520 MB DataArrayTexture for ~215 unused morphs.
+  const usedMorphs: number[] = [...vowels.values(), ...face.boundIndices(mesh)];
+  if (blinkIndex !== undefined) usedMorphs.push(blinkIndex);
+  const remapped = compactPmxMorphs(mesh, usedMorphs);
+  if (remapped) {
+    for (const [key, oldIdx] of Array.from(vowels.entries())) {
+      const nextIdx = remapped.get(oldIdx);
+      if (nextIdx !== undefined) vowels.set(key, nextIdx);
+      else vowels.delete(key);
+    }
+    mouthIndex = mouthIndex !== undefined ? remapped.get(mouthIndex) : undefined;
+    blinkIndex = blinkIndex !== undefined ? remapped.get(blinkIndex) : undefined;
+    face.remapMesh(mesh, remapped);
+  }
   return {
     root: mesh, bones, physicsStats: physics.stats,
     express(mouth, blink, happy, emotion) {
@@ -193,6 +237,8 @@ function limitPortraitPose(root: THREE.Object3D) {
 
 export function relaxArms(rig: AvatarRig) {
   const { bones } = rig;
+  const mesh = rig.root as THREE.SkinnedMesh;
+  const spread = !rig.vrm && mesh.isSkinnedMesh ? pmxArmSpread(mesh, getMmdBones(mesh)) : .20;
   const rest: NonNullable<AvatarRig["rest"]> = {};
   for (const side of ["left", "right"] as const) {
     const outward = side === "left" ? 1 : -1;
@@ -201,9 +247,13 @@ export function relaxArms(rig: AvatarRig) {
     if (arm) {
       const direction = elbow ? arm.worldToLocal(elbow.getWorldPosition(new THREE.Vector3())).normalize()
         : localAxis(arm, new THREE.Vector3(outward, 0, 0));
-      const down = localAxis(arm, new THREE.Vector3(outward * 0.2, -1, 0.08).normalize());
+      const down = localAxis(arm, loweredArmDirection(outward, spread));
       arm.quaternion.multiply(new THREE.Quaternion().setFromUnitVectors(direction, down));
-      if (elbow) elbow.rotation.y = -Math.sign(direction.x) * 0.18;
+      const hand = bones[`${side}Hand`], forearm = garmentForearmDirection(outward, spread);
+      if (elbow && hand && forearm) {
+        const localHand = elbow.worldToLocal(hand.getWorldPosition(new THREE.Vector3())).normalize();
+        elbow.quaternion.multiply(new THREE.Quaternion().setFromUnitVectors(localHand, localAxis(elbow, forearm)));
+      } else if (elbow) elbow.rotation.y = -Math.sign(direction.x) * 0.18;
     }
     for (const part of ["Shoulder", "UpperArm", "LowerArm"] as const) {
       const joint = `${side}${part}` as const;

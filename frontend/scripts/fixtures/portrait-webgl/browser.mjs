@@ -7,7 +7,7 @@ import { VRM_MOUTH, PMX_MOUTH, mouthWeights } from "../../../src/audio/lipSyncEn
 
 const format = document.querySelector('meta[name="format"]').content;
 const phase = document.querySelector('meta[name="phase"]').content;
-const W = 960, H = 864, dt = 1 / 30;
+const W = 960, H = 864, WW=1360, WH=960, dt = 1 / 30;
 const views = [-30, 0, 30], viewIds = ["m30", "front", "p30"];
 const expected = ["idle_loop", "LookAround", "Thinking", "Relax", "Sleepy", "Blush"];
 const wait = ms => new Promise(r => setTimeout(r, ms));
@@ -134,12 +134,14 @@ async function run() {
     cameras:cameras.map(c=>({position:c.position.toArray(),target:[head.x,c.position.y,head.z],fov:c.fov,near:c.near,far:c.far})),
     physics:rig.physicsStats ?? {profile:"VRM runtime spring manager",joints:rig.vrm?.springBoneManager?.joints?.size ?? null},
     textures,enabled:Object.fromEntries(expected.map(k=>[k,{duration:clips.get(k).duration,tracks:clips.get(k).tracks.length}])),rows:[],captures:[]};
-  const save=async (id,camSet=cameras)=>{
-    for(let i=0;i<3;i++) {
+  const save=async (id,camSet=cameras,labels=viewIds)=>{
+    const w=camSet===cameras?W:WW, h=camSet===cameras?H:WH;
+    if(renderer.domElement.width!==w || renderer.domElement.height!==h) renderer.setSize(w,h,false);
+    for(let i=0;i<camSet.length;i++) {
       renderer.render(scene,camSet[i]);
       check(!shaderError && !gl.isContextLost() && gl.getError()===gl.NO_ERROR,"WebGL drawing failure");
       check(renderer.info.render.triangles>0 && renderer.info.render.calls>0,"Empty draw");
-      const name=id+"-"+viewIds[i], blob=await new Promise(resolve=>renderer.domElement.toBlob(resolve,"image/png"));
+      const name=id+"-"+labels[i], blob=await new Promise(resolve=>renderer.domElement.toBlob(resolve,"image/png"));
       check(blob && blob.size>16000,"Empty PNG"); await post("frame/"+name,blob,"image/png");
       report.captures.push({name,bytes:blob.size,triangles:renderer.info.render.triangles,calls:renderer.info.render.calls});
     }
@@ -185,20 +187,21 @@ async function run() {
         return obj;
       }
       const points=torsoPoints(), top=portrait.crownY+.035*height;
-      const bottom=Math.min(...Object.values(points).map(p=>p.y))-.045*height;
+      const bottom=Math.min(...Object.values(points).map(p=>p.y))-.105*height;
       const cy=(top+bottom)/2, cd=(top-bottom)/2/Math.tan(T.MathUtils.degToRad(portraitFov/2));
       const tx=(points.leftHip.x+points.rightHip.x)/2,tz=(points.leftHip.z+points.rightHip.z)/2;
-      const wide=cameras.map((orig,i)=>{
-        const c=orig.clone(),a=T.MathUtils.degToRad(views[i]);
+      const wideCamera=deg=>{
+        const c=template.clone(),a=T.MathUtils.degToRad(deg);c.aspect=WW/WH;
         c.position.set(tx+cd*Math.sin(a),cy,tz+cd*Math.cos(a));c.near=cd/100;c.far=cd+height*5;
         c.lookAt(tx,cy,tz);c.updateProjectionMatrix();c.updateMatrixWorld(true);return c;
-      });
-      report.torso={size:[W,H],target:[tx,cy,tz],cameras:wide.map(c=>({position:c.position.toArray(),fov:c.fov})),landmarks:{}};
+      };
+      const wide=views.map(wideCamera), oblique=[-60,60].map(wideCamera);
+      report.torso={size:[WW,WH],target:[tx,cy,tz],angles:[...views,-60,60],cameras:[...wide,...oblique].map(c=>({position:c.position.toArray(),fov:c.fov})),landmarks:{}};
       function torsoReceipt(id){
         const pts=torsoPoints();
-        report.torso.landmarks[id]=wide.map(c=>Object.fromEntries(Object.entries(pts).map(([k,p])=>{
-          const q=p.clone().project(c),x=(1+q.x)*W/2,y=(1-q.y)*H/2;
-          check(x>0 && x<W && y>0 && y<H && Math.abs(q.z)<1,"Torso landmark outside picture: "+id+" "+k);
+        report.torso.landmarks[id]=[...wide,...oblique].map(c=>Object.fromEntries(Object.entries(pts).map(([k,p])=>{
+          const q=p.clone().project(c),x=(1+q.x)*WW/2,y=(1-q.y)*WH/2;
+          check(x>0 && x<WW && y>0 && y<WH && Math.abs(q.z)<1,"Torso landmark outside picture: "+id+" "+k);
           return [k,[x,y]];
         })));
       }
@@ -245,7 +248,8 @@ async function run() {
         }
         check(samples>=10 && peak.rmsPx>0.1,"No visible sampled peak for "+name);
         const live=snapshot(rig.root);restorePeak();
-        await save("peak-"+name);torsoReceipt(name);await save("torso-"+name,wide);live();
+        await save("peak-"+name);torsoReceipt(name);await save("torso-"+name,wide);
+        await save("oblique-"+name,oblique,["m60","p60"]);live();
         report.rows.push({id:name,samples,reference:idle?"settled idle at 1.0s":"last idle step before natural entry",peak,trace});
         await note("captured-peak-"+name);
         if(!idle) previous=name;
@@ -266,12 +270,15 @@ async function run() {
         report.rows.push({id,vowel,input,mood,blink:lid,closed,weights:mouthWeights(m,format)});
         await save(id);
       };
-      await face("rest",null,0,"neutral",0);
-      for(const v of Object.keys(VRM_MOUTH)) await face("vowel-"+v,v,.38,"neutral",0);
-      await face("closed","aa",.38,"neutral",0,1);
-      for(const v of Object.keys(VRM_MOUTH)) await face("strong-"+v,v,.8,"neutral",0);
+      if(phase==="face"){
+        await face("rest",null,0,"neutral",0);
+        for(const v of Object.keys(VRM_MOUTH)) await face("vowel-"+v,v,.38,"neutral",0);
+        await face("closed","aa",.38,"neutral",0,1);
+        for(const v of Object.keys(VRM_MOUTH)) await face("strong-"+v,v,.8,"neutral",0);
+      }
       for(const mood of Object.keys(emotionProfiles)) await face("emotion-"+mood,"ih",.38,mood,.44);
-      await face("repeat",null,0,"neutral",0);
+      if(phase==="emotions") await face("emotion-repeat","ih",.38,"neutral",.44);
+      else await face("repeat",null,0,"neutral",0);
     }
     report.simulatedSteps=steps;
     await post("done",report);

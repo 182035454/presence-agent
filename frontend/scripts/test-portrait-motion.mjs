@@ -16,6 +16,54 @@ const V = () => new THREE.Vector3();
 const rad = THREE.MathUtils.degToRad, deg = THREE.MathUtils.radToDeg;
 const rounded = n => Math.round(n * 100) / 100;
 
+// Cross-sections in world space distinguish a hidden hand from a forearm
+// actually inside the lower garment. The portrait clips do not key skirt bones.
+test('PMX forearms keep clearance from the flared lower garment throughout each habit', {skip:!hasLocalPmx},async t=>{
+  const rig=await loadRig(t,'pmx'), mesh=rig.root, geom=mesh.geometry, bones=mesh.skeleton.bones;
+  t.after(()=>rig.dispose()); relaxArms(rig); mesh.updateMatrixWorld(true);
+  const skirt=bones.map(b=>{
+    for(let p=b;p;p=p.parent) if(/スカート|裙|skirt|dress/i.test(p.name)) return true;
+    return false;
+  });
+  const verts=new Map(), triangles=[];
+  const sk=geom.attributes.skinIndex, wt=geom.attributes.skinWeight, idx=geom.index;
+  const cloth=i=>[0,1,2,3].some(k=>wt.getComponent(i,k)>.3 && skirt[sk.getComponent(i,k)]);
+  const vertex=i=>{if(!verts.has(i))verts.set(i,mesh.getVertexPosition(i,V()).applyMatrix4(mesh.matrixWorld));return verts.get(i);};
+  for(let i=0;i<idx.count;i+=3){
+    const ids=[idx.getX(i),idx.getX(i+1),idx.getX(i+2)];
+    if(!ids.some(cloth))continue;
+    const [a,b,c]=ids.map(vertex);
+    triangles.push({a,b,c,low:Math.min(a.y,b.y,c.y),high:Math.max(a.y,b.y,c.y)});
+  }
+  assert.ok(triangles.length>100);
+  const ray=new THREE.Ray(), hit=V(), hand=V(), elbow=V(), p=V(), center=V();
+  let hits=0;const closest={};
+  for(const name of names){
+    const url=URL.createObjectURL(new Blob([await readFile(new URL('../public/animations/'+name+'.vrma',import.meta.url))]));
+    let clip; try {clip=await loadVrmaClip(mesh,url);} finally {URL.revokeObjectURL(url);}
+    const mixer=new THREE.AnimationMixer(mesh);
+    mixer.clipAction(clip).play(); let min=Infinity;
+    for(let f=0;f<48;f++){
+      mixer.setTime((f+.5)*clip.duration/48); rig.update(0); mesh.updateMatrixWorld(true);
+      center.copy(rig.bones.leftUpperArm.getWorldPosition(V())).lerp(rig.bones.rightUpperArm.getWorldPosition(V()),.5);
+      for(const side of sides){
+        rig.bones[side+'LowerArm'].getWorldPosition(elbow); rig.bones[side+'Hand'].getWorldPosition(hand);
+        for(const u of [.22,.40,.57,.73,.88,1]){
+          p.copy(elbow).lerp(hand,u);
+          ray.origin.set(center.x,p.y,center.z); ray.direction.copy(p).sub(ray.origin).normalize();
+          let radius=0;
+          for(const tri of triangles) if(p.y>=tri.low && p.y<=tri.high && ray.intersectTriangle(tri.a,tri.b,tri.c,false,hit))
+            radius=Math.max(radius,hit.distanceTo(ray.origin));
+          if(radius>0){hits++; min=Math.min(min,(p.distanceTo(ray.origin)-radius)/elbow.distanceTo(hand));}
+        }
+      }
+    }
+    closest[name]=Math.round(min*1000)/1000; mixer.stopAllAction();mixer.uncacheRoot(mesh);
+  }
+  t.diagnostic('Minimum radial clearance / forearm length per motion: '+JSON.stringify(closest));
+  assert.ok(hits>250 && Object.values(closest).every(x=>Number.isFinite(x)&&x>.08),JSON.stringify(closest));
+});
+
 async function loadRig(t, format) {
   // Node's fetch handles only our in-memory assets. A mistaken remote URL must fail closed.
   const fetchAsset = globalThis.fetch;

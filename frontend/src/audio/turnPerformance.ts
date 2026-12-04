@@ -51,8 +51,14 @@ export class TurnPerformance {
   feedMicFrame(samples: Float32Array, sampleRate: number, probability: number): boolean {
     const scope = this.scope;
     if (!this.localVad || !this.localAsr || !scope) return false;
-    const playing = this.player()?.isPlaying === true;
-    this.vad.frame({ ...scope, samples, sampleRate, probability: playing ? probability : 0, playing, noiseCalibrated: true });
+    const player = this.player();
+    const playing = player?.isPlaying === true;
+    const playbackRms = playing ? (player?.getPlaybackRms?.() ?? 0) : 0;
+    // Raise barge-in floor during loud speaker playback so acoustic leakage cannot self-interrupt.
+    this.vad.frame({
+      ...scope, samples, sampleRate, probability: playing ? probability : 0, playing,
+      noiseCalibrated: playbackRms < 0.08,
+    });
     return this.scope !== scope; // The scoped cancel callback retires the turn synchronously.
   }
 

@@ -38,6 +38,7 @@ export function useFacePresence(options: Options) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const objectVisible = useRef(false);
   const shutterEpoch = useRef<number | null>(null);
+  const resetTrackerRef = useRef<(() => void) | null>(null);
   const current = useRef(options);
   current.current = options;
   const [enabled, setEnabled] = useState(false);
@@ -52,7 +53,14 @@ export function useFacePresence(options: Options) {
     let stopped = false, workerReady = false, busy = false, raf = 0;
     let lastFace = -Infinity, lastObject = -Infinity, lastFrame = -1;
     let lastValidWallMs = 0, trackingStartedAt = 0, consecutiveSingle = 0, staleTimer = 0;
+    let zeroFaceSince = 0;
     let pendingCutEpoch: number | undefined;
+    resetTrackerRef.current = () => {
+      tracker.reset();
+      consecutiveSingle = 0;
+      zeroFaceSince = 0;
+      setState(prev => ({ ...prev, primaryLocked: false, primaryLost: false, consecutiveSingleFace: 0, bystanderX: null }));
+    };
     let face: Box | undefined, objectBox: Box | undefined;
     let result: { time: number; epoch: number; hits: ObjectHit[] } | undefined;
 
@@ -160,6 +168,7 @@ export function useFacePresence(options: Options) {
       const point = (box: Box) => gazePoint(box, video.videoWidth, video.videoHeight, mirrored);
       const primary = tracked.primaryBox ? point(tracked.primaryBox) : { x: 0, y: 0 };
       const bystanderX = tracked.bystanderBox ? point(tracked.bystanderBox).x : null;
+      // Fail-closed privacy: cut immediately if the locked owner is missing or another face appears.
       if (tracked.primaryLost || tracked.faceCount !== 1) protectPrivate(bystanderX ?? 0);
       consecutiveSingle = tracked.faceCount === 1 && !tracked.primaryLost ? Math.min(consecutiveSingle + 1, 60) : 0;
       face = tracked.faceCount === 1 ? tracked.primaryBox ?? undefined : undefined;
@@ -232,6 +241,7 @@ export function useFacePresence(options: Options) {
     });
     return () => {
       stopped = true;
+      resetTrackerRef.current = null;
       shutterEpoch.current = null;
       window.clearInterval(staleTimer);
       cancelAnimationFrame(raf);
@@ -245,6 +255,7 @@ export function useFacePresence(options: Options) {
 
   return { videoRef, state, objectVisible, enabled,
     clearCameraError: () => setState(prev => ({ ...prev, error: "" })),
+    resetPrimaryLock: () => resetTrackerRef.current?.(),
     captureForReview: () => { if (enabled && options.modeRef.current === "private") shutterEpoch.current = options.epochRef.current; },
     startCamera: () => { setState(initial); setEnabled(true); },
     stopCamera: () => { setEnabled(false); setState(initial); } };

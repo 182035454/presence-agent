@@ -6,6 +6,7 @@ from contextlib import aclosing
 import hmac
 import json
 import logging
+import math
 import secrets
 import httpx
 from time import perf_counter
@@ -41,18 +42,65 @@ adapters = ModelAdapters(settings)
 
 # Process-wide connection registry so a privacy.cut in any tab immediately stops all tabs
 _connected_clients: dict[str, WebSocket] = {}
+_ws_send_locks: dict[int, asyncio.Lock] = {}
 # Per-tab public listening credentials never enter storage or shared snapshots.
 _public_stt_grants: dict[str, tuple[int, bool, str]] = {}
 _active_reply_tasks: set[asyncio.Task[None]] = set()
 _reply_speakers: dict[asyncio.Task, asyncio.Task] = {}
 _active_vision_tasks: dict[str, asyncio.Task[None]] = {}
+_MAX_USER_TEXT_CHARS = 8000
+_MAX_OBS_ID_CHARS = 64
+_MAX_CROP_B64_CHARS = 4 * 1024 * 1024
+_MAX_CONCURRENT_VISION_PER_CONN = 2
 
 
 def _safe_int(value: object, default: int = 0) -> int:
-    try:
-        return int(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    if isinstance(value, bool) or not isinstance(value, int):
         return default
+    if value < -(2**62) or value > 2**62:
+        return default
+    return value
+
+
+def _safe_str(value: object, *, max_len: int = _MAX_USER_TEXT_CHARS) -> str:
+    if not isinstance(value, str):
+        return ""
+    return value.strip()[:max_len]
+
+
+def _safe_cut_ms(raw: object) -> float | None:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    val = float(raw)
+    return val if math.isfinite(val) and 0.0 <= val <= 600_000.0 else None
+
+
+def _can_claim_local_ws(ws: WebSocket, origin: str | None) -> bool:
+    if isinstance(ws, WebSocket) and not _is_loopback_client(ws):
+        return False
+    peer = getattr(ws, "client", None)
+    if peer is not None and not _is_loopback_client(ws):
+        return False
+    if origin and not is_loopback_url(origin):
+        return False
+    return True
+
+
+def _redact_private_metadata(snap: dict[str, object]) -> None:
+    snap["private_memory_count"] = None
+    snap["has_suspended"] = False
+    snap["context_budget"] = None
+    snap["recent_events"] = []
+
+
+async def _ws_send_json(ws: WebSocket, payload: dict[str, object]) -> bool:
+    lock = _ws_send_locks.setdefault(id(ws), asyncio.Lock())
+    try:
+        async with lock:
+            await ws.send_json(payload)
+        return True
+    except (WebSocketDisconnect, RuntimeError, ConnectionError):
+        return False
 
 
 def _mode_state_message(
@@ -65,6 +113,8 @@ def _mode_state_message(
     # Never include raw private chat text in broadcast or general mode.state snapshots
     clean_snap = dict(snap)
     clean_snap["suspended_preview"] = None
+    if clean_snap.get("mode") == "private" and is_controller is False:
+        _redact_private_metadata(clean_snap)
     msg: dict[str, object] = {
         "type": "mode.state",
         "provider_mode": settings.provider_mode,
@@ -114,15 +164,9 @@ async def _broadcast_mode_state(snap: dict[str, object], fallback_ws: WebSocket 
     for cid, client in list(_connected_clients.items()):
         if client is fallback_ws:
             sent_to_fallback = True
-        try:
-            await client.send_json(_mode_state_message(snap, is_controller=session.is_controller(cid), connection_id=cid))
-        except Exception:
-            pass
+        await _ws_send_json(client, _mode_state_message(snap, is_controller=session.is_controller(cid), connection_id=cid))
     if fallback_ws is not None and not sent_to_fallback:
-        try:
-            await fallback_ws.send_json(_mode_state_message(snap))
-        except Exception:
-            pass
+        await _ws_send_json(fallback_ws, _mode_state_message(snap))
 
 
 def _cancel_reply_task(task: asyncio.Task) -> None:
@@ -204,6 +248,9 @@ async def inspect_state(request: Request) -> dict[str, object]:
     snap = dict(session.state_snapshot())
     snap["suspended_preview"] = None
     snap["controller_online"] = session.active_controller_conn_id in _connected_clients
+    provided_token = request.headers.get("x-control-token", "").strip()
+    if snap.get("mode") == "private" and session.has_paired_controller() and not session.has_valid_controller_token(provided_token):
+        _redact_private_metadata(snap)
     snap["recent_events"] = [
         sanitize_event_record(e)
         for e in snap.get("recent_events", [])
@@ -378,33 +425,49 @@ async def _stream_turn_reply(
     # consumer holds at most one additional PCM block and never opens two Jingjing streams.
     ready: asyncio.Queue[str | None] = asyncio.Queue()
     text_count = 0
+    audio_count = 0
+    chat_failed = False
+    tts_failed = False
+    client_gone = False
+
+    async def send_frame(payload: dict[str, object]) -> bool:
+        nonlocal client_gone
+        ok = await _ws_send_json(ws, payload)
+        if not ok:
+            client_gone = True
+        return ok
 
     async def report(exc, source):
+        if client_gone:
+            return
         session.log_event("provider.failed", error=type(exc).__name__)
         if current():
-            await ws.send_json({"type": "turn.error", **scope, **_provider_error(exc, source)})
+            await send_frame({"type": "turn.error", **scope, **_provider_error(exc, source)})
 
     async def publish_text():
-        nonlocal text_count
+        nonlocal text_count, chat_failed
         try:
             async with aclosing(sentences):
-                if not current():
+                if not current() or client_gone:
                     return
                 async for sentence in sentences:
-                    if not current():
+                    if not current() or client_gone:
                         break
                     if text_count == 0:
                         mark("first_phrase_ms")
-                        await ws.send_json({"type": "turn.stage", **scope, "stage": "synthesizing"})
+                        if not await send_frame({"type": "turn.stage", **scope, "stage": "synthesizing"}):
+                            break
                         if not current():
                             break
                     text_count += 1
-                    await ws.send_json({"type": "segment.text", **scope, "segment_id": text_count, "text": sentence,
-                                        "emotion": infer_emotion(sentence)})
+                    if not await send_frame({"type": "segment.text", **scope, "segment_id": text_count, "text": sentence,
+                                             "emotion": infer_emotion(sentence)}):
+                        break
                     if not current():
                         break
                     ready.put_nowait(sentence)
         except Exception as exc:
+            chat_failed = True
             await report(exc, "chat")
         finally:
             ready.put_nowait(None)
@@ -414,18 +477,19 @@ async def _stream_turn_reply(
             yield sentence
 
     async def play_audio():
+        nonlocal audio_count
         prime_audio = not getattr(adapters, "uses_jingjing_chunks", False)
         async with aclosing(_prefetch_phrases(queued_phrases(), current, _voice_chunks_with_rate, prime_audio)) as phrases:
             segment_id = 0
             async for sentence, stream in phrases:
-                if not current():
+                if not current() or client_gone or chat_failed:
                     return
                 total_samples = 0
                 begun = False
                 tag: dict[str, object] = {}
                 async with aclosing(stream) as audio:
                     async for offset, pcm_b64, total_samples, sample_rate in audio:
-                        if not current():
+                        if not current() or client_gone or chat_failed:
                             return
                         mark("tts_first_pcm_ms")
                         if not begun:
@@ -434,13 +498,14 @@ async def _stream_turn_reply(
                                 return
                             segment_id += 1
                             tag = {**scope, "segment_id": segment_id}
-                            await ws.send_json(
+                            if not await send_frame(
                                 {"type": "segment.begin", **tag, "text": sentence, "sample_rate": sample_rate,
                                  "emotion": infer_emotion(sentence)}
-                            )
-                        if not current():
+                            ):
+                                return
+                        if not current() or client_gone or chat_failed:
                             return
-                        await ws.send_json(
+                        if not await send_frame(
                             {
                                 "type": "audio.chunk",
                                 **tag,
@@ -448,20 +513,23 @@ async def _stream_turn_reply(
                                 "pcm_b64": pcm_b64,
                                 "sample_rate": sample_rate,
                             }
-                        )
+                        ):
+                            return
                         mark("first_ws_chunk_ms")
                 if not total_samples:
                     raise RuntimeError("TTS returned no PCM")
-                if current():
+                if current() and not client_gone and not chat_failed:
                     # Only mark stream_complete AFTER segment.end actually finishes sending without error
-                    await ws.send_json({"type": "segment.end", **tag, "total_samples": total_samples})
-                    if current():
+                    if await send_frame({"type": "segment.end", **tag, "total_samples": total_samples}) and current():
+                        audio_count = segment_id
                         session.mark_segment_stream_complete(turn_id, epoch, segment_id)
 
     async def deliver_audio():
+        nonlocal tts_failed
         try:
             await play_audio()
         except Exception as exc:
+            tts_failed = True
             if session.is_active_turn(turn_id, epoch):
                 session.playback_stopped()
             await report(exc, "tts")
@@ -472,9 +540,21 @@ async def _stream_turn_reply(
     _reply_speakers[owner] = speaker
     try:
         await publish_text()  # Dispatch the model immediately in this turn.
-        await asyncio.shield(speaker)
-        if current():
-            await ws.send_json({"type": "turn.done", **scope, "segment_count": text_count})
+        if chat_failed or client_gone:
+            speaker.cancel()
+            await asyncio.gather(speaker, return_exceptions=True)
+        else:
+            await asyncio.shield(speaker)
+        if current() and not client_gone:
+            done_payload: dict[str, object] = {
+                "type": "turn.done",
+                **scope,
+                "segment_count": text_count,
+            }
+            if chat_failed or tts_failed:
+                done_payload["failed"] = True
+                done_payload["audio_segments"] = audio_count
+            await send_frame(done_payload)
     finally:
         if _reply_speakers.pop(owner, None) is not None:
             speaker.cancel()
@@ -539,9 +619,9 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     _connected_clients[conn_id] = ws
 
     # Persisted controller claim: never read control_token from URL query string (prevents URL/log leaks).
-    # First-ever connection auto-pairs when unclaimed; returning controllers authenticate via in-band control.auth.
+    # First-ever connection auto-pairs ONLY from loopback; returning controllers authenticate via in-band control.auth.
     issued_token: str | None = None
-    if not session.has_paired_controller():
+    if not session.has_paired_controller() and _can_claim_local_ws(ws, origin):
         issued_token = session.claim_initial_controller(conn_id)
 
     is_ctrl = _is_controller_conn(conn_id)
@@ -551,18 +631,32 @@ async def websocket_endpoint(ws: WebSocket) -> None:
     local_vision_tasks: dict[str, asyncio.Task[None]] = {}
 
     try:
-        await ws.send_json(
+        if not await _ws_send_json(
+            ws,
             _mode_state_message(session.state_snapshot(), is_controller=is_ctrl,
                                 control_token=issued_token if is_ctrl else None, connection_id=conn_id)
-        )
+        ):
+            return
         while True:
-            msg = await ws.receive_json()
+            try:
+                msg = await ws.receive_json()
+            except WebSocketDisconnect:
+                break
+            except (json.JSONDecodeError, KeyError, ValueError, RecursionError, UnicodeDecodeError):
+                session.log_event("ws.invalid_frame", conn_id=conn_id)
+                try:
+                    await ws.close(code=1003)
+                except Exception:
+                    pass
+                break
             received_at = perf_counter()
             if not isinstance(msg, dict):
                 continue
             msg_type = msg.get("type")
+            if not isinstance(msg_type, str):
+                continue
             epoch = _safe_int(msg.get("mode_epoch"), 0)
-            obs_id = str(msg.get("obs_id", "")).strip()
+            obs_id = _safe_str(msg.get("obs_id"), max_len=_MAX_OBS_ID_CHARS)
 
             if msg_type == "control.reclaim":
                 if not _is_loopback_client(ws) or (origin and not is_loopback_url(origin)):
@@ -581,7 +675,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                 continue
 
             if msg_type == "control.auth":
-                provided_token = str(msg.get("control_token", "")).strip()
+                provided_token = _safe_str(msg.get("control_token"), max_len=256)
                 if session.authenticate_controller(
                     conn_id,
                     provided_token,
@@ -620,8 +714,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     if _is_controller_conn(conn_id) and reported_turn == session.turn_id
                     else 0
                 )
-                raw_cut_ms = msg.get("local_cut_ms")
-                local_cut_ms = float(raw_cut_ms) if isinstance(raw_cut_ms, (int, float)) else None
+                local_cut_ms = _safe_cut_ms(msg.get("local_cut_ms"))
                 snap = session.cut_to_public(
                     last_full_segment_id=last_full,
                     local_cut_ms=local_cut_ms,
@@ -705,7 +798,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     session.log_event("control.denied", action="user.message", conn_id=conn_id)
                     await ws.send_json({"type": "control.denied", "action": "user.message", "mode_epoch": session.mode_epoch})
                     continue
-                text = str(msg.get("text", "")).strip()
+                text = _safe_str(msg.get("text"), max_len=_MAX_USER_TEXT_CHARS)
                 if not text:
                     continue
                 turn_id = session.start_user_turn(text, epoch)
@@ -774,15 +867,19 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     )
                 )
                 _track_reply_task(local_active_task)
-                await ws.send_json(_mode_state_message(session.state_snapshot(), is_controller=_is_controller_conn(conn_id)))
+                await _ws_send_json(ws, _mode_state_message(
+                    session.state_snapshot(), is_controller=_is_controller_conn(conn_id), connection_id=conn_id
+                ))
 
             elif msg_type == "obs.begin":
-                if not _is_controller_conn(conn_id):
+                if not _is_controller_conn(conn_id) or not obs_id:
+                    continue
+                if len(local_vision_tasks) >= _MAX_CONCURRENT_VISION_PER_CONN:
                     continue
                 manual = msg.get("manual") is True
                 started = session.begin_observation(
                     obs_id=obs_id,
-                    label=str(msg.get("label", "物品")).strip()[:48] or "物品",
+                    label=_safe_str(msg.get("label"), max_len=48) or "物品",
                     epoch=epoch,
                     owner_conn_id=conn_id,
                     manual=manual,
@@ -810,13 +907,17 @@ async def websocket_endpoint(ws: WebSocket) -> None:
                     speaking_obs = None
 
             elif msg_type == "obs.frame":
-                if not _is_controller_conn(conn_id):
+                if not _is_controller_conn(conn_id) or not obs_id:
                     continue
-                crop_b64 = str(msg.get("crop_b64", ""))
+                raw_crop = msg.get("crop_b64")
+                if not isinstance(raw_crop, str) or len(raw_crop) > _MAX_CROP_B64_CHARS:
+                    continue
+                crop_b64 = raw_crop
                 obs = session.get_observation(obs_id)
                 if (
                     not obs or not session.can_accept_observation(obs_id, epoch, owner_conn_id=conn_id)
                     or obs.candidate_ready or obs_id in _active_vision_tasks
+                    or len(local_vision_tasks) >= _MAX_CONCURRENT_VISION_PER_CONN
                 ):
                     continue
                 task = asyncio.create_task(_inspect_frame(ws, conn_id, obs_id, epoch, obs.label, crop_b64))
@@ -865,6 +966,7 @@ async def websocket_endpoint(ws: WebSocket) -> None:
         if was_controller:
             session.playback_stopped()
         _connected_clients.pop(conn_id, None)
+        _ws_send_locks.pop(id(ws), None)
         _public_stt_grants.pop(conn_id, None)
         # Release active conn binding while keeping persisted controller_token_hash in SQLite
         session.release_controller_connection(conn_id)

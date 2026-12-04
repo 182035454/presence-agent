@@ -61,18 +61,37 @@ def _visible_crop_type(encoded: str) -> str | None:
         return None
 
 
-SENTENCE_END = re.compile(r'''(?:[。！？!?；;\n]+|(?<!\d)\.|\.(?=\D))[”’」』"']*''')
+SENTENCE_END = re.compile(
+    r'''(?:[。！？!?；;\n]+|…+|\.{2,}(?!\.)|(?<![\d.])\.(?=\s|[\u4e00-\u9fff]|$)|(?<=\d)\.(?=\s|[\u4e00-\u9fff]))[”’」』"']*'''
+)
+_ABBREV_END_RE = re.compile(r"(?:^|[\s(（])(?:Mr|Mrs|Ms|Dr|Prof|Sr|Jr|vs|etc|St|No|e\.g|i\.e)\.$", re.IGNORECASE)
+_LIST_ITEM_RE = re.compile(r"^\s*\d+\.$")
+_URL_PARTIAL_RE = re.compile(r"(?:https?://|www\.)\S+\.$", re.IGNORECASE)
+_HAS_SPEAKABLE_RE = re.compile(r"[\u4e00-\u9fffA-Za-z0-9]")
 FIRST_COMMA = re.compile(r"[，、]|(?<![0-9]),(?![0-9])")
 MIN_OPENING_CHARS = 5
 
 
 def take_sentences(text: str) -> tuple[list[str], str]:
     start = 0
-    sentences = []
+    sentences: list[str] = []
     for end in SENTENCE_END.finditer(text):
-        sentence = text[start:end.end()].strip()
-        if sentence:
-            sentences.append(sentence)
+        candidate = text[start:end.end()].strip()
+        if not candidate:
+            start = end.end()
+            continue
+        if candidate.endswith(".") and (
+            _ABBREV_END_RE.search(candidate)
+            or _LIST_ITEM_RE.fullmatch(candidate)
+            or _URL_PARTIAL_RE.search(candidate)
+        ):
+            continue
+        if not _HAS_SPEAKABLE_RE.search(candidate):
+            if sentences:
+                sentences[-1] = sentences[-1] + candidate
+            start = end.end()
+            continue
+        sentences.append(candidate)
         start = end.end()
     return sentences, text[start:]
 
@@ -101,8 +120,9 @@ def take_phrases(text: str, first: bool) -> tuple[list[str], str]:
 async def text_sentences(text: str, *, early: bool = False) -> AsyncIterator[str]:
     sentences, tail = take_phrases(text, early)
     for sentence in sentences:
-        yield sentence
-    if tail.strip():
+        if _HAS_SPEAKABLE_RE.search(sentence):
+            yield sentence
+    if tail.strip() and _HAS_SPEAKABLE_RE.search(tail):
         yield tail.strip()
 
 
@@ -197,7 +217,7 @@ async def _read_wav_pcm(parts: AsyncIterator[bytes], chunk_samples: int, *, nati
             if not channels:
                 raise ValueError("WAV data before fmt")
             width = channels * 2
-            unknown = size == 0xffffffff
+            unknown = size in (0, 0x7fffffff, 0xffffffff)
             while unknown or size:
                 n = chunk_samples * width if unknown else min(size, chunk_samples * width)
                 block = await read(n, width if unknown and native_chunks else 0)
@@ -330,9 +350,11 @@ class ModelAdapters:
                 _mark("llm_first_token_ms")
                 sentences, pending = take_phrases(pending + token, first)
                 for sentence in sentences:
+                    if not _HAS_SPEAKABLE_RE.search(sentence):
+                        continue
                     first = False
                     yield sentence
-        if pending.strip():
+        if pending.strip() and _HAS_SPEAKABLE_RE.search(pending):
             yield pending.strip()
 
     async def _chat_tokens(
@@ -565,7 +587,8 @@ class ModelAdapters:
             if "proxy" in signature(connect).parameters:  # proxy discovery was added in websockets 15
                 options["proxy"] = None
         _mark("tts_request_ms")
-        async with connect(self.cfg.tts_ws_url, additional_headers=headers, open_timeout=15, **options) as ws:
+        pending_pcm = bytearray()
+        async with connect(self.cfg.tts_ws_url, additional_headers=headers, open_timeout=15, close_timeout=2, **options) as ws:
             await ws.send(command("run-task", {
                 "task_group": "audio", "task": "tts", "function": "SpeechSynthesizer",
                 "model": self.cfg.tts_model, "input": {},
@@ -576,9 +599,13 @@ class ModelAdapters:
                 try:
                     frame = await asyncio.wait_for(ws.recv(), timeout=30.0)
                 except asyncio.TimeoutError as exc:
-                    raise RuntimeError("CosyVoice timed out waiting for audio") from exc
+                    raise TimeoutError("CosyVoice timed out waiting for audio") from exc
                 if isinstance(frame, bytes):
-                    yield frame
+                    pending_pcm.extend(frame)
+                    even = len(pending_pcm) - (len(pending_pcm) % 2)
+                    if even:
+                        yield bytes(pending_pcm[:even])
+                        del pending_pcm[:even]
                     continue
                 header = json.loads(frame)["header"]
                 if header["event"] == "task-started":

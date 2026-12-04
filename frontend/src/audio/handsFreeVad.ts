@@ -123,6 +123,11 @@ export class VoiceDetector {
     }
     return p;
   }
+
+  suppressEcho() {
+    this.strongFrames = 0;
+    this.continuation = 0;
+  }
 }
 
 /** All lengths below are counts of 20 ms microphone frames, independent of render/timer jitter. */

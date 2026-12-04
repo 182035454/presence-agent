@@ -27,13 +27,14 @@ def font(size, bold=False):
 def load(id_, view):
     with Image.open(base / f"{id_}-{view}.png") as im:
         im.load()
-        assert im.format == "PNG" and im.size == (W, H) and "A" in im.getbands()
+        sw,sh=report["torso"]["size"] if id_.startswith(("torso-","oblique-")) else (W,H)
+        assert im.format == "PNG" and im.size == (sw, sh) and "A" in im.getbands()
         a = im.getchannel("A")
         hist = a.histogram()
-        assert hist[0] > W*H*.03 and sum(hist[190:]) > W*H*.06, "Missing model silhouette"
+        assert hist[0] > sw*sh*.03 and sum(hist[190:]) > sw*sh*.06, "Missing model silhouette"
         source = im.convert("RGBA")
     # The scene itself is transparent. Give translucent materials a fixed, documented matte.
-    bg = Image.new("RGBA", (W, H), "#344456")
+    bg = Image.new("RGBA", (sw, sh), "#344456")
     return Image.alpha_composite(bg, source).convert("RGB")
 
 
@@ -64,21 +65,22 @@ def region(view, what):
     return (max(0,round(cx-w/2)),max(0,round(cy-h/2)),min(W,round(cx+w/2)),min(H,round(cy+h/2)))
 
 
-def sheet(file, title, sub, rows, cell, crop=None):
+def sheet(file, title, sub, rows, cell, crop=None, extra_angles=False):
     cw, ch = cell
     w, top, pad, left, rh = 20+157+3*(cw+8)+12, 106, 8, 157, ch+12
     im = Image.new("RGB",(w,top+rh*len(rows)+24),"#111a26")
     d = ImageDraw.Draw(im)
     d.text((20,9),prefix+"   /   "+title,font=font(26,True),fill="#f1f6fb")
     d.text((20,46),sub,font=font(15),fill="#b4c5d5")
-    for j, title_ in enumerate(angles):
+    for j, title_ in enumerate(["-60 deg","0 deg","+60 deg"] if extra_angles else angles):
         d.text((20+left+j*(cw+pad),77),title_,font=font(17,True),fill="#8edbc8")
     for i, (id_,label,detail) in enumerate(rows):
         y = top+i*rh
         d.text((20,y+10),label,font=font(18,True),fill="#eef4f8")
         d.text((20,y+40),detail,font=font(14),fill="#b5c6d4")
-        for j,v in enumerate(views):
-            p = load(id_,v)
+        for j,v in enumerate(["m60","front","p60"] if extra_angles else views):
+            frame=id_.replace("torso-","oblique-",1) if extra_angles and j!=1 else id_
+            p = load(frame,v)
             if crop: p=p.crop(region(v,crop))
             p.thumbnail((cw,ch), Image.Resampling.LANCZOS)
             if crop and (p.width<cw and p.height<ch):
@@ -108,15 +110,16 @@ def diff(a,b,crop=None):
             "over24":int(np.sum(d>=24)),"max":int(d.max())}
 
 
-ids = sorted({c["name"].rsplit("-",1)[0] for c in report["captures"]})
-assert {p.stem for p in base.glob("*.png")} == {k+"-"+v for k in ids for v in views}
+ids = sorted({c["name"].rsplit("-",1)[0] for c in report["captures"] if not c["name"].startswith("oblique-")})
+assert {p.stem for p in base.glob("*.png")} == {c["name"] for c in report["captures"]}
 metrics={"format":fmt,"phase":phase,"threshold":"max absolute 8-bit RGB channel difference >= 8 on an identical matte",
          "rois":{v:{what:region(v,what) for what in ("mouth","face","upper")} for v in views},"views":{}}
 if phase == "motion":
     rows=[("peak-"+r["id"],r["id"],decimals(r["peak"]["clipSeconds"])+"  /  "+f'{r["peak"]["rmsPx"]:.2f} px') for r in report["rows"]]
     sheet(fmt+"-motions.png","Motion peaks","Local clip time and landmark RMS in 960 x 864 pixels. Columns show the same evaluated pose.",rows,(384,346))
     wide=[("torso-"+r["id"],r["id"],decimals(r["peak"]["clipSeconds"])) for r in report["rows"]]
-    sheet(fmt+"-torso.png","Torso and upper thighs","Same six captured peaks as the portrait. Compare abdomen, both forearms and sleeve edges across columns.",wide,(432,389))
+    sheet(fmt+"-torso.png","Torso and upper thighs","Same six captured peaks as the portrait. Compare abdomen, both forearms and sleeve edges across columns.",wide,(504,356))
+    sheet(fmt+"-oblique.png","Side checks","Extra oblique views of the same peaks help separate the forearms, hanging fabric and rear attachment.",wide,(504,356),extra_angles=True)
     rec=[("reference","Reference","1 s settled idle"),("peak-LookAround","LookAround","sampled apex"),
          ("return-0","Return","first idle frame"),("return-05","Settle","+0.50 s"),("return-2","Settle","+2.00 s")]
     sheet(fmt+"-settle.png","Hair and shoulder return","Peak, natural return, then fixed-step idle. Keep the same camera column when comparing.",rec,(360,324))
@@ -128,7 +131,7 @@ if phase == "motion":
 else:
     vs=["aa","ih","ou","ee","oh"]
     moods=["neutral","gentle","happy","sad","surprised","thinking","shy","angry"]
-    for group,label in [("vowel","0.38"),("strong","0.80")]:
+    for group,label in ([("vowel","0.38"),("strong","0.80")] if phase=="face" else []):
         rows=[("rest","Rest","no vowel")]+[(group+"-"+v,v.upper(),label+" input") for v in vs]+[("closed","Closed","AA + closure")]
         sheet(fmt+"-"+group+"s.png","Five vowels  /  "+label,"Same pose, light, neutral expression and open eyes. Native lip crops enlarged with nearest neighbour.",rows,(255,125),"mouth")
     sheet(fmt+"-emotions.png","Sentence emotions","Constant IH 0.38, blink 0.44. Compare brows, cheeks and eyelids with the neutral row.",
@@ -139,16 +142,20 @@ else:
         for group,states,roi in [("vowel",["rest"]+["vowel-"+s for s in vs],"mouth"),
                                  ("strong",["rest"]+["strong-"+s for s in vs],"mouth"),
                                  ("emotion",["emotion-"+s for s in moods],"face")]:
+            if phase=="emotions" and group!="emotion": continue
             by[group]={a+"/"+b:diff(data[a],data[b],region(v,roi)) for a,b in itertools.combinations(states,2)}
         by["emotionMouth"]={m:diff(data["emotion-neutral"],data["emotion-"+m],region(v,"mouth")) for m in moods[1:]}
         by["emotionUpper"]={m:diff(data["emotion-neutral"],data["emotion-"+m],region(v,"upper")) for m in moods[1:]}
-        by["repeat"]=diff(data["rest"],data["repeat"]);by["closed"]=diff(data["rest"],data["closed"])
+        if phase=="emotions":
+            by["repeat"]=diff(data["emotion-neutral"],data["emotion-repeat"])
+        else:
+            by["repeat"]=diff(data["rest"],data["repeat"]);by["closed"]=diff(data["rest"],data["closed"])
         metrics["views"][v]=by
         del data
 (base/"pixels.json").write_text(json.dumps(metrics,indent=2)+"\n",encoding="utf-8")
-if phase=="face":
+if phase in ("face","emotions"):
     for v,z in metrics["views"].items():
-        assert z["repeat"]["changed"]==z["closed"]["changed"]==0, f"Repeat or closed control moved: {v}"
-        for name in ("vowel","strong","emotion"):
+        assert z["repeat"]["changed"]==0 and (phase!="face" or z["closed"]["changed"]==0), f"Repeat or closed control moved: {v}"
+        for name in (("vowel","strong","emotion") if phase=="face" else ("emotion",)):
             assert all(p["over8"]>0 for p in z[name].values()),f"Indistinguishable {name} frames at {v}"
-print(f"Read back {len(ids)*3} {fmt.upper()} {phase} PNGs",flush=True)
+print(f"Read back {len(report['captures'])} {fmt.upper()} {phase} PNGs",flush=True)

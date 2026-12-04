@@ -3,6 +3,7 @@ import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import type { VRM, VRMHumanBoneName } from "@pixiv/three-vrm";
 import { createVRMAnimationClip, VRMAnimationLoaderPlugin, VRMAnimation } from "@pixiv/three-vrm-animation";
 import { getMmdBones } from "./avatarRig.ts";
+import { garmentForearmDirection, loweredArmDirection, pmxArmSpread } from "./pmxArmClearance.ts";
 
 const labels = {
   LookAround: "环顾", Thinking: "安静思考", Relax: "放松舒展", Sleepy: "犯困发呆", Blush: "害羞",
@@ -16,7 +17,7 @@ const loader = new GLTFLoader().register(parser => new VRMAnimationLoaderPlugin(
 // Apply the same envelope in normalized humanoid space *before* the VRM 0/1
 // conversion or the PMX bind-axis conversion. Accessory and position tracks
 // are deliberately not targets of seated portrait animation.
-function portraitAnimation(source: VRMAnimation) {
+function portraitAnimation(source: VRMAnimation, spread?: number) {
   const out = new VRMAnimation();
   out.duration = source.duration;
   out.restHipsPosition.copy(source.restHipsPosition);
@@ -33,9 +34,15 @@ function portraitAnimation(source: VRMAnimation) {
     const side = joint.startsWith("left") ? 1 : -1;
     rest.identity();
     if (joint.endsWith("UpperArm")) {
-      rest.setFromUnitVectors(new THREE.Vector3(side, 0, 0), new THREE.Vector3(side * .23, -1, .08).normalize());
+      const down = spread === undefined ? new THREE.Vector3(side * .23, -1, .08).normalize() : loweredArmDirection(side, spread);
+      rest.setFromUnitVectors(new THREE.Vector3(side, 0, 0), down);
     } else if (joint.endsWith("LowerArm")) {
-      rest.setFromAxisAngle(new THREE.Vector3(0, 1, 0), -side * .18);
+      const forearm = spread === undefined ? undefined : garmentForearmDirection(side, spread);
+      if (forearm && spread !== undefined) {
+        const horizontal = new THREE.Vector3(side, 0, 0);
+        const upper = new THREE.Quaternion().setFromUnitVectors(horizontal, loweredArmDirection(side, spread));
+        rest.setFromUnitVectors(horizontal, forearm.applyQuaternion(upper.invert()));
+      } else rest.setFromAxisAngle(new THREE.Vector3(0, 1, 0), -side * .18);
     }
     const limit = THREE.MathUtils.degToRad(degrees);
     const track = raw.clone();
@@ -82,7 +89,7 @@ export function createMmdAnimationClip(animation: VRMAnimation, mesh: THREE.Skin
   const tracks: THREE.QuaternionKeyframeTrack[] = [];
   const q = new THREE.Quaternion();
   // Portrait motion uses rotation tracks above the pelvis. Feet stay in their bind pose.
-  for (const [joint, source] of portraitAnimation(animation).humanoidTracks.rotation) {
+  for (const [joint, source] of portraitAnimation(animation, pmxArmSpread(mesh, bones)).humanoidTracks.rotation) {
     const bone = bones[joint];
     if (!bone) continue;
     const parentBasis = basis(bone.parent), inverseBasis = basis(bone).clone().invert();

@@ -24,7 +24,9 @@ interface ActiveSource {
 export class PcmPlayer {
   private ctx: AudioContext | null = null;
   private analyser: AnalyserNode | null = null;
-  private echo: { node: AnalyserNode; window: Float32Array<ArrayBuffer>; matcher: PlaybackEcho } | null = null;
+  private mediaDest: MediaStreamAudioDestinationNode | null = null;
+  private audioEl: HTMLAudioElement | null = null;
+  private echo: { node: AnalyserNode; mute: GainNode; window: Float32Array<ArrayBuffer>; matcher: PlaybackEcho } | null = null;
   private analyserData: Uint8Array<ArrayBuffer> = new Uint8Array(new ArrayBuffer(256));
   private turnGain: GainNode | null = null;
 
@@ -81,7 +83,44 @@ export class PcmPlayer {
       this.analyser = this.ctx.createAnalyser();
       this.analyser.fftSize = 256;
       this.analyserData = new Uint8Array(new ArrayBuffer(this.analyser.frequencyBinCount));
-      this.analyser.connect(this.ctx.destination);
+      // Route browser output via MediaStreamAudioDestinationNode -> <audio> when supported so
+      // Chromium WebRTC AEC receives the far-end speaker reference (crbug 687574 mitigation).
+      let routedViaElement = false;
+      if (typeof document !== "undefined" && typeof Audio === "function"
+          && typeof this.ctx.createMediaStreamDestination === "function") {
+        try {
+          const dest = this.ctx.createMediaStreamDestination();
+          const el = new Audio();
+          el.autoplay = true;
+          el.srcObject = dest.stream;
+          this.analyser.connect(dest);
+          this.mediaDest = dest;
+          this.audioEl = el;
+          void el.play().catch(() => {});
+          routedViaElement = true;
+        } catch {
+          this.mediaDest = null;
+          this.audioEl = null;
+        }
+      }
+      if (!routedViaElement) {
+        this.analyser.connect(this.ctx.destination);
+      }
+      // Keep the echo reference analyser warm & attached to a 0-gain sink so Web Audio
+      // never prunes the branch and the first 260 ms of playback is never all zeros.
+      if (typeof this.analyser.getFloatTimeDomainData === "function") {
+        const node = this.ctx.createAnalyser();
+        node.fftSize = Math.min(32768, 2 ** Math.ceil(Math.log2(this.ctx.sampleRate * 0.48)));
+        const mute = this.ctx.createGain();
+        mute.gain.value = 0;
+        this.analyser.connect(node);
+        node.connect(mute);
+        mute.connect(this.ctx.destination);
+        this.echo = { node, mute, window: new Float32Array(node.fftSize), matcher: new PlaybackEcho() };
+      }
+    }
+    if (this.audioEl?.paused) {
+      void this.audioEl.play().catch(() => {});
     }
     if (this.ctx.state === "suspended") {
       this.onAudioBlocked?.(true);
@@ -382,6 +421,7 @@ export class PcmPlayer {
     }
 
     this.clearStartTimers();
+    this.clearEchoReference();
     const lastFull = this.lastFullSegmentId;
     const cutTurnId = this.activeTurnId;
     if (cutTurnId > this.minAcceptedTurnId) {
@@ -410,7 +450,20 @@ export class PcmPlayer {
 
   public dispose(): void {
     this.instantPrivacyCutoff();
-    this.clearEchoReference();
+    if (this.echo) {
+      try { this.analyser?.disconnect(this.echo.node); } catch { /* ignore */ }
+      try { this.echo.node.disconnect(); } catch { /* ignore */ }
+      try { this.echo.mute.disconnect(); } catch { /* ignore */ }
+      this.echo.window.fill(0);
+      this.echo.matcher.clear();
+      this.echo = null;
+    }
+    if (this.audioEl) {
+      this.audioEl.pause();
+      this.audioEl.srcObject = null;
+      this.audioEl = null;
+    }
+    this.mediaDest = null;
     const ctx = this.ctx;
     this.ctx = null;
     this.analyser = null;
@@ -466,23 +519,28 @@ export class PcmPlayer {
   }
 
   isPlaybackEcho(input: Float32Array): boolean {
-    if (!this.ctx || !this.analyser || typeof this.analyser.getFloatTimeDomainData !== "function") return false;
-    if (!this.echo) {
-      const node = this.ctx.createAnalyser();
-      node.fftSize = Math.min(32768, 2 ** Math.ceil(Math.log2(this.ctx.sampleRate * .26)));
-      this.analyser.connect(node); // Analysis-only branch. No second speaker output.
-      this.echo = { node, window: new Float32Array(node.fftSize), matcher: new PlaybackEcho() };
-    }
+    if (!this.ctx || !this.echo) return false;
     this.echo.node.getFloatTimeDomainData(this.echo.window);
     return this.echo.matcher.matches(input, this.echo.window, this.ctx.sampleRate);
   }
 
+  getPlaybackRms(): number {
+    if (!this.isPlaying || !this.ctx) return 0;
+    if (this.echo) {
+      this.echo.node.getFloatTimeDomainData(this.echo.window);
+      const win = this.echo.window;
+      const len = Math.min(win.length, Math.max(256, Math.round(this.ctx.sampleRate * 0.04)));
+      let sum = 0;
+      for (let i = win.length - len; i < win.length; i++) sum += win[i] * win[i];
+      return Math.sqrt(sum / len);
+    }
+    return this.getMouthAmplitude() / 5.2;
+  }
+
   clearEchoReference() {
     if (!this.echo) return;
-    this.analyser?.disconnect(this.echo.node);
     this.echo.window.fill(0);
     this.echo.matcher.clear();
-    this.echo = null;
   }
 
   /** Normalized post-gain audio amplitude [0..1] for mouth lip-sync */

@@ -296,6 +296,40 @@ class DomainMemoryStore:
             AND action='revoke' AND event_id=? LIMIT 1
         """, (event_id,)).fetchone() is not None
 
+    def forget_targets_exist(self, ops: list[tuple]) -> bool:
+        """Check whether at least one forget op matches an active memory, summary, or stored turn."""
+        if not ops:
+            return False
+        summary_text, _ = self.latest_summary()
+        for op in ops:
+            kind = op[0]
+            if kind == "supersede":
+                slot = op[1]
+                row = self._conn.execute(
+                    "SELECT 1 FROM memories WHERE source_type=? AND slot_key=? AND status='active' LIMIT 1",
+                    (PRIVATE, slot),
+                ).fetchone()
+                if row is not None:
+                    return True
+                # Check if slot value appears in summary or prior private turns
+                tail = slot.split(":")[-1]
+                if tail and (tail in summary_text):
+                    return True
+            elif kind in ("forget_value", "forget_entity"):
+                target = self._private_forget_target(op)
+                if target is not None and target[1] is not None:
+                    return True
+                if kind == "forget_value" and op[2]:
+                    needle = str(op[2])
+                    if needle in summary_text:
+                        return True
+                    if self._conn.execute(
+                        "SELECT 1 FROM turns WHERE text LIKE ? LIMIT 1",
+                        (f"%{needle}%",),
+                    ).fetchone() is not None:
+                        return True
+        return False
+
     def list_private_memories(self) -> list[dict[str, str]]:
         """Wire keys are opaque and source-qualified, including independent slotless observations."""
         rules = self._recall_rules()
@@ -475,6 +509,7 @@ class DomainMemoryStore:
         limit: int = 5,
         *,
         exclude_event_ids: set[str] | None = None,
+        restrict_to_topic_slots: bool = True,
     ) -> list[MemoryItem]:
         """Search active facts via FTS5 BM25 + recency decay. Returns [] when nothing matches."""
         terms = tokenize_text(query, expand_aliases=True)[:MAX_QUERY_TERMS]
@@ -486,10 +521,22 @@ class DomainMemoryStore:
             return []
 
         fetch_limit = max(limit * 4, 20)
-        slots = sorted(topic_query_slots(query, self.budget_owner_names()))
+        owner_names = self.budget_owner_names()
+        slots = sorted(topic_query_slots(query, owner_names)) if restrict_to_topic_slots else []
+        strict_topic_scope = False
+        if slots:
+            # Restrict SQL strictly only when the whole query is focused on those topic slots.
+            # Compound questions ("租房预算多少？还有我对什么过敏？") keep general recall open and boost topic slots.
+            sub_clauses = [c.strip() for c in re.split(r"[，,。！？!?\n；;]+|(?:还有|另外|顺便)", query) if c.strip()]
+            has_unscoped_clause = any(
+                not topic_query_slots(c, owner_names)
+                and len(re.sub(r"^(?:请问|那|还有|另外|顺便|我|你|的|呢|吗)+", "", c).strip()) >= 2
+                for c in sub_clauses
+            )
+            strict_topic_scope = not has_unscoped_clause
         scope = ""
         params: list = [fts_query]
-        if slots:
+        if strict_topic_scope and slots:
             marks = ",".join("?" for _ in slots)
             scope = f"AND (m.source_type='public_chat' OR (m.source_type=? AND m.slot_key IN ({marks})))"
             params.extend((PRIVATE, *slots))
@@ -514,6 +561,7 @@ class DomainMemoryStore:
 
         now = time.time()
         excluded = exclude_event_ids or set()
+        slot_set = set(slots)
         scored: list[tuple[float, MemoryItem]] = []
         rules = None
         for r in rows:
@@ -531,7 +579,8 @@ class DomainMemoryStore:
             age_hours = max(0.0, (now - float(r["created_at"])) / 3600.0)
             recency_bonus = 0.35 * math.exp(-age_hours / 72.0)
             visual_bonus = 0.15 if r["source_type"] == "visual_observation" else 0.0
-            final_score = bm25_strength + recency_bonus + visual_bonus
+            slot_bonus = 1.2 if (slot_set and r["slot_key"] in slot_set) else 0.0
+            final_score = bm25_strength + recency_bonus + visual_bonus + slot_bonus
             scored.append(
                 (
                     final_score,
